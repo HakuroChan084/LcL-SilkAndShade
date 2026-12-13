@@ -66,6 +66,7 @@ public sealed class StockingGrid
 #if UNITY_EDITOR
     public static void Bake(BinaryWriter writer, int divisions, Vector4[] coordinates, int[] source)
     {
+        if (divisions < 1) throw new System.ArgumentOutOfRangeException(nameof(divisions));
         var points = new List<Vector3>();
         var triangles = new List<int>();
         int Index(int x, int y) => y * (divisions + 1) - y * (y - 1) / 2 + x;

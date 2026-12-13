@@ -287,9 +287,13 @@ public class CameraController : MonoBehaviour
         {
             alternate.Stockings.body.OutfitWind = fabric.body.skirt.Wind;
             alternate.Stockings.Update(pixel,hover);
+            fabric.TickPanel();
         }
-        else fabric.audio.Tick(Time.unscaledDeltaTime,false);
-        fabric.TickPanel();
+        else
+        {
+            fabric.audio.Tick(Time.unscaledDeltaTime,false);
+            fabric.UpdatePointer(pixel, hover, Mathf.Min(.05f, Time.unscaledDeltaTime), alternate);
+        }
         alternate.UpdateFace();
     }
 
@@ -383,6 +387,7 @@ public class CameraController : MonoBehaviour
                 }
                 else if (!IsDefaultActor && alternate.TryBegin(view, pixel))
                 {
+                    if (alternate.HoldingBodice) fabric.BeginPointer(pixel);
                     empty = false;
                     gesture = Gesture.Pull;
                 }
@@ -535,7 +540,12 @@ public class CameraController : MonoBehaviour
     {
         EndGesture();
         clickTime = -1;
-        if (IsDefaultActor) fabric?.Cancel(); else alternate.CancelGrip();
+        if (IsDefaultActor) fabric?.Cancel();
+        else
+        {
+            alternate.CancelGrip();
+            if (alternate.Stockings == null) fabric.HidePointer();
+        }
     }
 
     void OnApplicationFocus(bool focused)

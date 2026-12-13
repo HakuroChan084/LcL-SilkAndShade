@@ -52,6 +52,7 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     const float fabricStart = .16f, thighTop = .44f, fullTop = .54f;
     public Transform[] idleHair;
     Quaternion chestRest, headRest;
+    BodiceMotion bodice;
     Quaternion[] hairRest;
     bool restCaptured;
     readonly Dictionary<SkinnedMeshRenderer, Material[]> originals = new Dictionary<SkinnedMeshRenderer, Material[]>();
@@ -68,15 +69,13 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     float gripSide;
     bool held, heldHem;
     float dragScale;
-    readonly List<PickSurface> surfaces = new List<PickSurface>();
-
-    sealed class PickSurface
-    {
-        public MeshCollider collider;
-        public int[] triangles;
-        public List<Vector4> chart;
-        public Mesh ownedMesh;
-    }
+    StockingSurface.Part[] parts;
+    readonly List<Vector4> fabricChart = new List<Vector4>();
+    StockingSurface.Hit contact;
+    Camera gripCamera;
+    float gripDepth;
+    internal bool HoldingBodice => bodice?.Held == true;
+    internal Vector3 BodiceContact => contact.part.Contact(contact.triangle, contact.bary);
 
     public HosieryStyle[] Styles
     {
@@ -135,6 +134,23 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     public void BindSharedStage()
     {
         CaptureRest();
+        if (!authoredRig && bodice == null)
+        {
+            bool tall = characterId == "HuangQuan";
+            bodice = new BodiceMotion(transform, chest, tall ? 1.24f : 1.20f, tall ? .096f : .080f, tall ? 22 : 25);
+            var skins = GetComponentsInChildren<SkinnedMeshRenderer>(true);
+            parts = new StockingSurface.Part[skins.Length];
+            for (int i = 0; i < skins.Length; i++)
+            {
+                var skin = skins[i];
+                var part = parts[i] = new StockingSurface.Part(null, transform, skin.name, skin);
+                if (skin.name == "Body" || skin.name == "Body2") bodice.Bind(part);
+            }
+            var mesh = fabricRenderers[0].sharedMesh;
+            mesh.GetUVs(2, fabricChart);
+            if (fabricChart.Count != mesh.vertexCount) throw new InvalidOperationException("Missing fabric chart: " + characterId);
+        }
+        bodice?.Reset();
         faceParts.Clear();
         if(head) headAxis=head.InverseTransformDirection(transform.forward);
         int actorLayer = LayerMask.NameToLayer("Actor");
@@ -201,76 +217,43 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
         }
     }
 
-    void PreparePicking()
-    {
-        if (surfaces.Count != 0) return;
-        foreach (var renderer in fabricRenderers)
-        {
-            if (!renderer || !renderer.sharedMesh || !renderer.sharedMesh.isReadable) continue;
-            var mesh = renderer.sharedMesh;
-            var collider = renderer.gameObject.AddComponent<MeshCollider>();
-            Mesh ownedMesh=null;
-            if(authoredRig)
-            {
-                ownedMesh=new Mesh();
-                renderer.BakeMesh(ownedMesh);
-                collider.sharedMesh=ownedMesh;
-            }
-            else collider.sharedMesh = mesh;
-            var chart = new List<Vector4>();
-            mesh.GetUVs(2, chart);
-            if (chart.Count != mesh.vertexCount)
-            {
-                Destroy(collider);
-                if(ownedMesh)Destroy(ownedMesh);
-                continue;
-            }
-            surfaces.Add(new PickSurface { collider = collider, triangles = mesh.triangles, chart = chart, ownedMesh=ownedMesh });
-        }
-        Physics.SyncTransforms();
-    }
+    // Use the visible skinned triangle, not a collider frozen at the bind pose.
+    // Body2 can be in front of Body, and the hair must occlude both.
+    StockingSurface.Hit Pick(Camera camera, Vector2 pixel) => Stockings != null ?
+        Stockings.Pick(pixel) : StockingSurface.PickNearest(camera.ScreenPointToRay(pixel), parts);
 
-    bool Pick(Camera camera, Vector2 pixel, out Vector4 chart, out Vector3 point)
-    {
-        PreparePicking();
-        Physics.SyncTransforms();
-        chart = Vector4.zero;
-        point = Vector3.zero;
-        float nearest = float.PositiveInfinity;
-        var ray = camera.ScreenPointToRay(pixel);
-        foreach (var surface in surfaces)
-        {
-            if (!surface.collider || !surface.collider.Raycast(ray, out var hit, 20) || hit.distance >= nearest) continue;
-            int start = hit.triangleIndex * 3;
-            if (start < 0 || start + 2 >= surface.triangles.Length) continue;
-            Vector3 b = hit.barycentricCoordinate;
-            chart = surface.chart[surface.triangles[start]] * b.x
-                + surface.chart[surface.triangles[start+1]] * b.y
-                + surface.chart[surface.triangles[start+2]] * b.z;
-            point = hit.point;
-            nearest = hit.distance;
-        }
-        return nearest < float.PositiveInfinity;
-    }
+    internal bool HoverBodice(Camera camera, Vector2 pixel) => bodice.CanGrab(Pick(camera, pixel));
 
     public bool TryPick(Camera camera, Vector2 pixel, out Vector3 point)
     {
-        if (Stockings == null) return Pick(camera,pixel,out _,out point);
-        var hit=Stockings.Pick(pixel);
-        point=hit.world;
+        var hit = Pick(camera, pixel);
+        point = hit.world;
         return hit.hit;
     }
 
     public bool TryBegin(Camera camera, Vector2 pixel)
     {
+        var hit = Pick(camera, pixel);
         if (Stockings != null)
         {
-            var hit=Stockings.Pick(pixel);
             if (!Stockings.CanGrab(hit)) return false;
             Stockings.Begin(hit,pixel);
             return true;
         }
-        if (Current == null || !Pick(camera, pixel, out var chart, out var point)) return false;
+        if (!hit.hit) return false;
+        var point = hit.world;
+        if (bodice.TryBegin(hit))
+        {
+            contact = hit;
+            gripCamera = camera;
+            gripDepth = camera.WorldToScreenPoint(point).z;
+            return true;
+        }
+        if (Current == null || hit.part.renderer != fabricRenderers[0]) return false;
+        int t = hit.triangle;
+        var ids = hit.part.triangles;
+        var chart = fabricChart[ids[t]] * hit.bary.x + fabricChart[ids[t+1]] * hit.bary.y
+                  + fabricChart[ids[t+2]] * hit.bary.z;
         float side = chart.w < 0 ? -1 : 1;
         float top = Hem(side);
         if (Mathf.Abs(chart.w) < .5f || chart.y < fabricStart || chart.y > top + .015f) return false;
@@ -290,6 +273,12 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     public void Drag(Vector2 pixel, bool pressed)
     {
         if (Stockings != null) { Stockings.Drag(pixel,pressed); return; }
+        if (HoldingBodice)
+        {
+            if (!pressed) bodice.Release();
+            else bodice.Drag(gripCamera.ScreenToWorldPoint(new Vector3(pixel.x, pixel.y, gripDepth)) - contact.world);
+            return;
+        }
         if (!held) return;
         if (!pressed)
         {
@@ -359,6 +348,7 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     public void CancelGrip()
     {
         if (Stockings != null) { Stockings.Cancel(); return; }
+        bodice?.Reset();
         held = heldHem = false;
         gripTarget = gripVelocity = Vector2.zero;
         grip = Vector4.zero;
@@ -368,14 +358,14 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
 
     public void ResetFabric()
     {
-        if (Stockings != null) { if (WearingStockings) Stockings.Repair(); return; }
+        if (Stockings != null) { if (WearingStockings) Stockings.Repair(); else Stockings.Cancel(); return; }
         hems = previousHems = Vector2.zero;
         CancelGrip();
     }
 
     public void UndoHem()
     {
-        if (Stockings != null) { if (WearingStockings) Stockings.Undo(); return; }
+        if (Stockings != null) { if (WearingStockings) Stockings.Undo(); else Stockings.Cancel(); return; }
         hems = previousHems;
         CancelGrip();
     }
@@ -383,6 +373,8 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     public void ToggleIdle()
     {
         Stockings?.body.BeforeAnimation();
+        bodice?.Reset();
+        Stockings?.body.Bodice?.Reset();
         Idle = !Idle;
         if (!Idle) ApplyPose(0, 0);
     }
@@ -412,9 +404,9 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
 
     void OnDestroy()
     {
+        bodice?.Dispose();
         Stockings?.Dispose();
         Stockings=null;
-        foreach(var surface in surfaces)if(surface.ownedMesh){if(Application.isPlaying)Destroy(surface.ownedMesh);else DestroyImmediate(surface.ownedMesh);}
         foreach (var materials in fabricMaterials.Values)
             foreach (var material in materials) if (material) { if (Application.isPlaying) Destroy(material); else DestroyImmediate(material); }
         fabricMaterials.Clear();
@@ -424,8 +416,11 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
     {
         if (Stockings == null) TickGrip(dt);
         Stockings?.body.BeforeAnimation();
-        if (!Idle) return;
-        time += Mathf.Min(dt, .05f);
-        ApplyPose(Mathf.Sin(time * 1.6f) * .8f, Mathf.Sin(time * .78f) * 1.35f);
+        if (Idle)
+        {
+            time += Mathf.Min(dt, .05f);
+            ApplyPose(Mathf.Sin(time * 1.6f) * .8f, Mathf.Sin(time * .78f) * 1.35f);
+        }
+        bodice?.Tick(dt);
     }
 }

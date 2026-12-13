@@ -20,6 +20,8 @@ public sealed class StockingSurface
         readonly Matrix4x4[] matrices;
         readonly Vector3[] rest, restNormals, blink;
         internal Vector3 BindPosition(int index) => rest[index];
+        internal BodiceMotion bodice;
+        internal Vector2[] bodiceWeights;
         readonly int[] sampled;
         int generation;
         float blinkWeight;
@@ -178,9 +180,11 @@ public sealed class StockingSurface
                         if (w.weight2 > 0) IncludeBone(w.boneIndex2, leaf + 1);
                         if (w.weight3 > 0) IncludeBone(w.boneIndex3, leaf + 1);
                     }
-                // Damage relief affects the body. Other meshes only need a
-                // small margin at a shared edge for floating-point roundoff.
-                node.bounds.Expand(name == "body" ? .056f : .002f);
+                // Bounds.Expand grows the full diameter. Include all possible
+                // local displacements before transforming the node by its bones.
+                bool upper = (name == "body" || name == "hair" || name == "Body" || name == "Body2")
+                    && node.bounds.max.y >= 1.03f && node.bounds.min.y <= 1.36f;
+                node.bounds.Expand(upper ? 2 * BodiceMotion.Limit + .002f : name == "body" ? .056f : .002f);
                 node.boneCount = nodeBones.Count - node.boneStart;
                 nodeBones.Sort(node.boneStart, node.boneCount, Comparer<int>.Default);
             }
@@ -468,6 +472,23 @@ public sealed class StockingSurface
                 blinkWeight = renderer.GetBlendShapeWeight(0) * .01f;
         }
 
+        internal int SampleGeneration => generation;
+
+        // Pick and other probes share the position buffers. Even a matching
+        // pose cannot reuse them across another BeginSample.
+        internal bool MatchesLegSample(int stamp)
+        {
+            if (stamp != generation || !worldToLocal.Equals(renderer.transform.worldToLocalMatrix))
+                return false;
+            foreach (int id in legBones)
+            {
+                if (matrixSample[id] != generation) continue;
+                var matrix = worldToLocal * bones[id].localToWorldMatrix * poses[id];
+                if (!matrix.Equals(matrices[id])) return false;
+            }
+            return true;
+        }
+
         ref Matrix4x4 BoneMatrix(int id)
         {
             if (matrixSample[id] != generation)
@@ -531,6 +552,7 @@ public sealed class StockingSurface
         Vector3 SurfacePosition(int vertex)
         {
             Vector3 position = rest[vertex];
+            if (bodice != null && position.y > 1.03f) position = bodice.Displace(position, bodiceWeights[vertex]);
             if (!hasHem) return position;
             Vector4 p = hemBind[vertex];
             if (Mathf.Abs(p.w) != 1f) return position;
@@ -590,7 +612,7 @@ public sealed class StockingSurface
             Skin(triangles[triangle + 2]);
         }
 
-        void Skin(int i)
+        internal void Skin(int i)
         {
             if (sampled[i] == generation)
                 return;
@@ -633,6 +655,7 @@ public sealed class StockingSurface
 
     public readonly Part body;
     readonly Part[] parts;
+    internal readonly Part hair;
     public readonly Vector4[] bind;
     public readonly Vector2[] uv;
     public readonly Color[] colors;
@@ -661,7 +684,7 @@ public sealed class StockingSurface
                 source ? new[] {body} : new[]
             {
                 body,
-                new Part(reader, root, "hair"),
+                hair = new Part(reader, root, "hair"),
                 new Part(reader, root, "face"),
                 new Part(reader, root, "Lining")
             };
@@ -699,7 +722,7 @@ public sealed class StockingSurface
         return (mask[bit >> 3] & (1 << (bit & 7))) != 0;
     }
 
-    public Hit Pick(Ray ray, StockingDamage damage, Vector2 hemOffsets = default, Vector4 hemGrip = default)
+    internal static Hit PickNearest(Ray ray, Part[] parts)
     {
         Hit best = default;
         float distance = float.PositiveInfinity;
@@ -749,43 +772,51 @@ public sealed class StockingSurface
                         triangle = i,
                         bary = w
                     };
-                    if (part != body)
-                        continue;
-                    Vector4 anchor = bind[a] * w.x + bind[b] * w.y + bind[c] * w.z;
-                    // Match StockingGrid.Bake exactly. A mixed boundary face has
-                    // no subdivided cloth triangle, even very close to a leg vertex.
-                    if (Mathf.Abs(bind[a].w) != 1 || bind[b].w != bind[a].w || bind[c].w != bind[a].w)
-                        continue;
-                    Vector2 tex = uv[a] * w.x + uv[b] * w.y + uv[c] * w.z;
-                    best.bind = anchor;
-                    best.center = anchor;
-                    if (!IsCloth(tex)) continue;
-                    var style = damage.Style;
-                    float depth = style.HemHeight(anchor.w, hemOffsets) - anchor.y;
-                    bool cuff = false;
-                    if (style.HasHem)
-                    {
-                        float arc = hemGrip.y * anchor.w > 0 ? HosieryStyle.HemArc(anchor.w, StockingDamage.U(anchor), hemGrip) : 0;
-                        depth += hemGrip.z * arc;
-                        // The folded lace takes up less leg height. Test its material
-                        // courses so the grip follows the fine braid at the bottom.
-                        float hem = depth + anchor.y;
-                        float material = HosieryStyle.MaterialHeight(anchor.y, style.Top, hem);
-                        float drop = Mathf.Max(0, style.Top - hem);
-                        float foldedGrip = HosieryStyle.FoldWidth(drop) *
-                            Mathf.SmoothStep(0, 1, Mathf.InverseLerp(.006f, .040f, drop));
-                        cuff = hem >= 0 && depth >= -.014f &&
-                            (style.Top - material <= .0645f || depth <= foldedGrip);
-                    }
-                    if ((depth >= 0 || cuff) && !damage.Open(anchor))
-                    {
-                        best.cloth = depth >= 0;
-                        best.hem = cuff;
-                    }
                 }
             }
         }
+        return best;
+    }
 
+    public Hit Pick(Ray ray, StockingDamage damage, Vector2 hemOffsets = default, Vector4 hemGrip = default)
+    {
+        var best = PickNearest(ray, parts);
+        if (best.part != body) return best;
+        var ids = body.triangles;
+        int i = best.triangle;
+        int a = ids[i], b = ids[i + 1], c = ids[i + 2];
+        var w = best.bary;
+        Vector4 anchor = bind[a] * w.x + bind[b] * w.y + bind[c] * w.z;
+        // Match StockingGrid.Bake exactly. A mixed boundary face has
+        // no subdivided cloth triangle, even very close to a leg vertex.
+        if (Mathf.Abs(bind[a].w) != 1 || bind[b].w != bind[a].w || bind[c].w != bind[a].w)
+            return best;
+        Vector2 tex = uv[a] * w.x + uv[b] * w.y + uv[c] * w.z;
+        best.bind = anchor;
+        best.center = anchor;
+        if (!IsCloth(tex)) return best;
+        var style = damage.Style;
+        float depth = style.HemHeight(anchor.w, hemOffsets) - anchor.y;
+        bool cuff = false;
+        if (style.HasHem)
+        {
+            float arc = hemGrip.y * anchor.w > 0 ? HosieryStyle.HemArc(anchor.w, StockingDamage.U(anchor), hemGrip) : 0;
+            depth += hemGrip.z * arc;
+            // The folded lace takes up less leg height. Test its material
+            // courses so the grip follows the fine braid at the bottom.
+            float hem = depth + anchor.y;
+            float material = HosieryStyle.MaterialHeight(anchor.y, style.Top, hem);
+            float drop = Mathf.Max(0, style.Top - hem);
+            float foldedGrip = HosieryStyle.FoldWidth(drop) *
+                Mathf.SmoothStep(0, 1, Mathf.InverseLerp(.006f, .040f, drop));
+            cuff = hem >= 0 && depth >= -.014f &&
+                (style.Top - material <= .0645f || depth <= foldedGrip);
+        }
+        if ((depth >= 0 || cuff) && !damage.Open(anchor))
+        {
+            best.cloth = depth >= 0;
+            best.hem = cuff;
+        }
         return best;
     }
 }

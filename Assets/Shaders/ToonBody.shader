@@ -249,7 +249,7 @@ Shader "LcL/ToonBody"
                 float3 viewDirWS : TEXCOORD3;
                 float3 positionWS : TEXCOORD4;
                 float4 rest : TEXCOORD5;
-                half extension : TEXCOORD6;
+                float4 skinAndExtension : TEXCOORD6;
                 half4 leg : TEXCOORD7;
             };
 
@@ -430,6 +430,15 @@ Shader "LcL/ToonBody"
                 return max(cuff, max(.64*piping, .85*dots));
             }
 
+            // Average only pressure over a small, fixed material footprint.
+            // Differencing adjacent screen pixels magnifies 8-bit atlas steps on zoom.
+            float ReliefAt(float4 rest, float2 chart)
+            {
+                const float texel = 1.0 / 1024.0;
+                return PressureHeight(KnitSampleDamage(rest, chart,
+                    float2(2*texel, 0), float2(0, 2*texel)).a);
+            }
+
             // Skin and yarn share the same incident light. Optical depth controls
             // how much of this skin reaches the camera through the stocking.
             void ShadeHosiery(Varyings input, float3 N, float3 V, float3 L, half knit,
@@ -484,22 +493,70 @@ Shader "LcL/ToonBody"
                 }
                 half grain = fiber.a-.5;
                 half stitch = (fiber.r-.42)*.74+(fiber.g-.5)*.27+grain*.52;
+                // Fade out before the finer loops fall below two screen pixels.
+                // Use the continuous chart derivatives, including across the rear seam.
+                float2 weaveDx = instep > 0 ? skinDx : dxUV;
+                float2 weaveDy = instep > 0 ? skinDy : dyUV;
+                float2 footprint = max(abs(weaveDx),abs(weaveDy)) * repeat * float2(38,46);
+                half detail = 1-smoothstep(.105,.265,max(footprint.x,footprint.y));
+                half filament = 0, pores = 0;
+                half missing = damage.r;
+                UNITY_BRANCH
+                if (detail > 0)
+                {
+                    // A second scale of the mipmapped stitch tile follows the cloth.
+                    // Only the unpatterned grain channel stays on the underlying skin.
+                    const float2 fineScale = float2(12,27);
+                    half4 fine = SAMPLE_TEXTURE2D_GRAD(_FiberTile,sampler_FiberTile,
+                        (chart+weaveOffset)*fineScale, weaveDx*fineScale, weaveDy*fineScale);
+                    half weave = detail * (1-foldLayers.x);
+                    filament = weave * (fine.g-.5);
+                    stitch += weave * (.40*(fine.r-.42) + .18*(fine.g-.5) + .28*(fiber.r-.42));
+                    // Tighten the optical edge only. Keep pressure, clipping and
+                    // the partially unravelled runs independent of magnification.
+                    half rimWeight = weave * saturate(2*damage.g) * saturate(1-damage.b);
+                    missing = lerp(missing, smoothstep(.17,.83,missing-.10*(fine.r-.42)), rimWeight);
+                    const float2 grainScale = float2(2,5);
+                    pores = detail * (SAMPLE_TEXTURE2D_GRAD(_FiberTile,sampler_FiberTile,
+                        skinChart*grainScale, skinDx*grainScale, skinDy*grainScale).a-.5);
+                }
                 bool lifted = _KnitPull.w > .5;
                 float radial = KnitDistance(rest);
                 half contactWeight = (1-input.leg.z)*KnitContact(rest,radial);
                 half reliefLight = 0;
                 float2 castOffset = 0;
-                // Surface gradient of the pressure field, in world units.
+                // Project pressure on the original skinned surface. Differentiating
+                // the bulge itself makes every displaced triangle a different basis.
                 if (_KnitEnabled > .5 && !lifted)
                 {
-                    float height = PressureHeight(damage.a)*contactWeight*(1-overlap);
-                    float3 dx = ddx(input.positionWS), dy = ddy(input.positionWS);
+                    float3 dx = ddx(input.skinAndExtension.xyz), dy = ddy(input.skinAndExtension.xyz);
                     float3 u = cross(dy,N), v = cross(N,dx);
                     float det = dot(dx,u);
-                    float3 gradient = (u*ddx(height)+v*ddy(height))*sign(det)/max(abs(det),1e-12);
+                    float invDet = sign(det)/max(abs(det),1e-12);
+                    float support = contactWeight*(1-overlap);
+                    float2 dSupport = float2(ddx(support), ddy(support));
+                    float height = PressureHeight(damage.a);
+                    float2 dh = float2(ddx(height*support), ddy(height*support));
+                    // The chart wraps horizontally. One vertical unit is a metre,
+                    // while one horizontal unit spans the whole circumference.
+                    const float2 stepUV = float2(5,2)/1024.0;
+                    float2 pixel = max(abs(dxUV),abs(dyUV))/stepUV;
+                    float closeUp = 1-smoothstep(.65,1.2,max(pixel.x,pixel.y));
+                    // Keep the original footprint for distant pixels and the welt cut-off.
+                    if (_Hose.x == 6) closeUp *= smoothstep(.001,.003,hem);
+                    UNITY_BRANCH
+                    if (damage.a > .10 && closeUp > 0)
+                    {
+                        float2 du = float2(stepUV.x,0), dv = float2(0,stepUV.y);
+                        float2 slopeUV = float2(ReliefAt(rest,chart+du) - ReliefAt(rest,chart-du),
+                                                ReliefAt(rest,chart+dv) - ReliefAt(rest,chart-dv)) / (2*stepUV);
+                        float2 filtered = support * float2(dot(slopeUV,dxUV),dot(slopeUV,dyUV)) + height*dSupport;
+                        dh = lerp(dh,filtered,closeUp);
+                    }
+                    float3 gradient = (u*dh.x+v*dh.y)*invDet;
                     // Project the light into the leg chart. Sample towards the
                     // yarn casting the shadow, keeping the opposite lip lit.
-                    float2 chartLight = (dxUV*dot(u,L)+dyUV*dot(v,L))*sign(det)/max(abs(det),1e-12);
+                    float2 chartLight = (dxUV*dot(u,L)+dyUV*dot(v,L))*invDet;
                     castOffset = clamp(chartLight*.0016,-.012,.012);
                     float3 slope = gradient*rsqrt(1+1.15*dot(gradient,gradient));
                     reliefLight = clamp(-dot(slope,L),-.55,.55);
@@ -549,7 +606,7 @@ Shader "LcL/ToonBody"
                 half occlusion = (1-.39*hemShade)*(1-inner*(.08+.14*thigh));
                 half blush = saturate(knee*(.05+.47*front*front)+.17*ankle+.14*inner*thigh);
                 half3 skin = lerp(half3(.88,.634,.544),half3(.98,.452,.381),blush);
-                skin *= 1 + .055*(skinFiber.b-.5)+.024*(skinFiber.a-.5);
+                skin *= 1 + .055*(skinFiber.b-.5)+.024*(skinFiber.a-.5)+.050*pores;
                 half terminator = 4*key*(1-key);
                 half3 skinLight = irradiance + half3(.085,.033,.025)*terminator*_ES_CharacterMainLightBrightness;
                 half volume = smoothstep(.04,.98,nv*.55+lerp(2*sky-1,nl,day-backLight)*.45-.015);
@@ -558,14 +615,14 @@ Shader "LcL/ToonBody"
                 float3 H = SafeNormalize(V+L);
                 half nh = saturate(dot(N,H));
                 half3 skinGlint = half3(.095,.060,.044)*pow(nh,9)*key*(.6+.4*knee);
-                flesh += skinGlint*occlusion*_ES_CharacterMainLightBrightness;
+                flesh += skinGlint*(1+.18*pores)*occlusion*_ES_CharacterMainLightBrightness;
                 flesh *= 1 - half3(.14,.15,.16)*skinContact;
 
                 half lift = KnitTransfer(rest);
                 if (lifted) ClipKnitTransfer(damage.r,lift);
                 // Ownership is not stretch. Undeformed courses must retain their
                 // density even after the moving surface takes over their drawing.
-                half strain = lifted ? saturate(input.extension*(1+.10*_KnitPull.z)) : 0;
+                half strain = lifted ? saturate(input.skinAndExtension.w*(1+.10*_KnitPull.z)) : 0;
                 // Keep some yarn visible at the shoulders of a deep pull.
                 half crease = lifted ? input.leg.w : 0;
                 half yarnMass = (1-strain*(.68+.14*strain))*(1+.34*crease);
@@ -577,8 +634,8 @@ Shader "LcL/ToonBody"
                     float2 scale = _Hose.x == 5 ? float2(24,64) : float2(6,14);
                     float2 patternUV = (chart + weaveOffset) * scale;
                     float aa = hemAA;
-                    float2 patternDx = (instep > 0 ? skinDx : dxUV)*scale;
-                    float2 patternDy = (instep > 0 ? skinDy : dyUV)*scale;
+                    float2 patternDx = weaveDx*scale;
+                    float2 patternDy = weaveDy*scale;
                     if (_Hose.x == 6)
                     {
                         covered = smoothstep(-aa,aa,hem);
@@ -671,7 +728,7 @@ Shader "LcL/ToonBody"
                 silk += .12*fill*nv*nv+.11*backLight*grazingSheen;
                 half3 glintTint = lerp(half3(.86,.76,1),half3(1,.90,.87),day*.55);
                 half3 glint = glintTint;
-                glint *= silk*sheen*(1+.42*stitch+.09*knit)*occlusion*_ES_CharacterMainLightBrightness;
+                glint *= silk*sheen*(1+.42*stitch+.09*knit+.34*filament)*occlusion*_ES_CharacterMainLightBrightness;
                 glint += half3(.017,.018,.032)*edge*(1-key)*(.45+.55*sheen);
                 // Dense elastic has a rounded woven face, so its broad reflection
                 // remains readable even where the lace mask is fully opaque.
@@ -707,7 +764,7 @@ Shader "LcL/ToonBody"
                 // optical layer before sharing it between the two surfaces.
                 // This preserves the fitted colour at contact instead of removing
                 // the skin tint as soon as ownership moves to the lifted cloth.
-                half yarnAlpha = opacity*(1-damage.r);
+                half yarnAlpha = opacity*(1-missing);
                 half tintFloor = min(tint.r,min(tint.g,tint.b));
                 half absorption = 1+(1-yarnAlpha)*(1-tintFloor);
                 half layerAlpha = yarnAlpha*absorption;
@@ -730,6 +787,7 @@ Shader "LcL/ToonBody"
             Varyings vert(Attributes input)
             {
                 Varyings output;
+                output.skinAndExtension = float4(TransformObjectToWorld(input.positionOS.xyz), input.color.b);
                 float4 relief = KnitRecovery(input.reliefUV, input.rest, input.reliefIds, input.reliefWeights);
                 input.positionOS.xyz += relief.xyz + HoseHemDisplacement(input.rest,input.normalOS.xyz);
                 VertexPositionInputs positionInputs = GetVertexPositionInputs(input.positionOS.xyz);
@@ -739,7 +797,6 @@ Shader "LcL/ToonBody"
                 radial *= rsqrt(max(dot(radial,radial),.00001));
                 output.leg.xy = smoothstep(-.12,.94,float2(radial.y,-sign(input.rest.w)*radial.x));
                 output.leg.zw = half2(relief.w, input.color.a);
-                output.extension = input.color.b;
                 output.positionWS = positionInputs.positionWS;
                 output.uv.xy = input.uv;
                 output.uv.zw = input.uv2;

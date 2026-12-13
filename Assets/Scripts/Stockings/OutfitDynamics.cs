@@ -32,9 +32,9 @@ internal sealed class OutfitDynamics
             case "+HairS": return new Profile(Group.Lock, 17, .52f, 27, .076f, .004f, .011f);
             case "+Fringe": return new Profile(Group.Fringe, 21, .60f, 14, .032f, .002f, .0035f);
             case "+EardropS": return new Profile(Group.Earring, 21, .32f, 52, .055f, 0, .004f);
-            case "+SkirtS": return new Profile(Group.Train, 13, .57f, 29, .36f, .003f, .032f);
+            case "+SkirtS": return new Profile(Group.Train, 13, .57f, 58, .36f, .006f, .032f);
             case "+SkirtB": return new Profile(Group.Bow, 16, .56f, 23, .105f, .003f, .009f);
-            case "+HemF": return new Profile(Group.Hem, 18, .63f, 21, .103f, .004f, .008f);
+            case "+HemF": return new Profile(Group.Hem, 15, .58f, 87, .103f, .009f, .008f);
             case "+SleeveB": return new Profile(Group.Sleeve, 15, .57f, 31, .19f, .006f, .017f);
             case "+ForearmArmTwist": return new Profile(Group.Cuff, 22, .68f, 9, .035f, .017f, .002f);
             case "+UpperArmTwist":
@@ -53,7 +53,9 @@ internal sealed class OutfitDynamics
     {
         public Transform bone;
         public Profile profile;
-        public Joint chain;
+        public Joint chain, panel;
+        public Vector2 fold, foldSpeed;
+        public int depth;
         public int side;
         public Vector3 tip, rest, pivot, previous, offset, velocity;
         public float mass, phase, pick, follow;
@@ -128,8 +130,13 @@ internal sealed class OutfitDynamics
             if (map.TryGetValue(t.parent, out var parent) && parent.profile.group == j.profile.group)
             {
                 j.chain = parent.chain;
+                j.depth = parent.depth + 1;
                 parent.tip = t.localPosition;
             }
+            if (j.profile.group == Group.Hem || j.profile.group == Group.Train)
+                j.panel = j.chain;
+            else if (j.profile.group == Group.Tassel && parent != null)
+                j.panel = parent.panel;
             j.phase = (float)j.profile.group * 1.81f + j.side * .44f + joints.Count * .09f;
             joints.Add(j);
         }
@@ -200,8 +207,6 @@ internal sealed class OutfitDynamics
             // metal pieces and the opposite sleeve remain independent.
             if (j.profile.group == group)
             {
-                if (group == Group.Train) gain = Mathf.Max(gain, j.side == selected.side ? .51f : .14f);
-                if (group == Group.Hem) gain = Mathf.Max(gain, .22f);
                 if (group == Group.Fringe) gain = Mathf.Max(gain, j.side * selected.side < 0 ? .08f : .3f);
                 if (group == Group.Sleeve && j.side == selected.side) gain = Mathf.Max(gain, .55f);
             }
@@ -211,6 +216,13 @@ internal sealed class OutfitDynamics
             float fraction = Vector3.Distance(socket, j.bone.TransformPoint(j.tip)) /
                 Mathf.Max(.018f, Vector3.Distance(socket, hit.world));
             j.follow = gain * Mathf.Clamp(fraction, .08f, 1.28f);
+            if (selected.panel != null && j.panel != null && j.profile.group == selected.panel.profile.group)
+            {
+                // Pull both rails at the centre seam, but let the opposite
+                // corner lag an off-centre grab. A hanging ornament loads its rail too.
+                float adjacent = j.profile.group == Group.Hem ? .67f : j.side == selected.side ? .64f : .14f;
+                j.follow = j.chain == selected.panel ? 1 : Mathf.Lerp(adjacent, 1, Mathf.Clamp01(gain));
+            }
         }
         return true;
     }
@@ -225,6 +237,7 @@ internal sealed class OutfitDynamics
         {
             j.initialized = false;
             j.velocity = j.offset = Vector3.zero;
+            j.foldSpeed = j.fold = Vector2.zero;
         }
     }
 
@@ -251,6 +264,40 @@ internal sealed class OutfitDynamics
         return point;
     }
 
+    // Bend around the waistband instead of translating a tip straight into
+    // its socket. Fold angles are absolute relative to the sampled rest pose:
+    // adding the full hand displacement at each child would stretch the panel.
+    Vector3 Fold(Joint j, Vector3 arm, Vector3 pull, Vector3 reference, float scale, int steps, float h)
+    {
+        bool front = j.profile.group == Group.Hem;
+        var up = root.up;
+        var outward = front ? root.forward : Vector3.ProjectOnPlane(j.chain.pivot - root.position, up).normalized;
+        var tangent = Vector3.Cross(up, outward);
+        Vector2 target = Vector2.zero;
+        bool held = selected != null && j.follow > 0;
+        if (held)
+        {
+            float drop = Mathf.Max(.12f * scale, Vector3.Dot(j.chain.pivot - reference, up));
+            float rise = Mathf.Max(0, Vector3.Dot(pull, up));
+            float forward = Vector3.Dot(pull, outward);
+            float bend = Mathf.Atan((1.65f * rise + forward) / drop) * 1.55f;
+            float side = Mathf.Atan(Vector3.Dot(pull, tangent) / (1.12f * drop));
+            float share = front ? (j.depth == 0 ? .71f : 1.31f) : .48f + .25f * j.depth;
+            target = new Vector2(Mathf.Max(-.075f, bend) * share, side) * j.follow;
+        }
+        float omega = held ? 33f : j.profile.frequency;
+        float damping = 2 * omega * (held ? .81f : j.profile.damping);
+        for (int i = 0; i < steps; i++)
+        {
+            j.foldSpeed += ((target - j.fold) * (omega * omega) - j.foldSpeed * damping) * h;
+            j.fold += j.foldSpeed * h;
+        }
+        // Gravity returns the fold to its hanging pose. Limit the inward
+        // overshoot, not the outward travel, before capsule projection.
+        return Quaternion.AngleAxis(-Mathf.Max(-.08f,j.fold.x) * Mathf.Rad2Deg, tangent) *
+               Quaternion.AngleAxis(j.fold.y * Mathf.Rad2Deg, outward) * arm;
+    }
+
     public void Tick(CharacterDrag owner, float dt, float wind)
     {
         float scale = Mathf.Max(.01f, Mathf.Abs(root.lossyScale.y));
@@ -262,11 +309,11 @@ internal sealed class OutfitDynamics
         var breeze = root.right * (.66f * Mathf.Sin(time * 1.83f) + .29f * Mathf.Sin(time * 3.16f)) +
                      root.forward * (.36f * Mathf.Cos(time * 2.06f));
         for (int k = 0; k < capsules.Length; k++) capsules[k].Sample(scale);
-        Vector3 pull = Vector3.zero;
+        Vector3 pull = Vector3.zero, panelPull = Vector3.zero, reference = Vector3.zero;
         if (selected != null)
         {
-            var reference = part.Contact(grip.triangle, grip.bary);
-            pull = travel + grip.world - reference;
+            reference = part.Contact(grip.triangle, grip.bary);
+            pull = panelPull = travel + grip.world - reference;
             // Smooth saturation rather than a hard stop at maximum tension.
             float limit = selected.profile.travel * scale;
             pull /= Mathf.Sqrt(1 + pull.sqrMagnitude / (limit * limit));
@@ -294,7 +341,15 @@ internal sealed class OutfitDynamics
             j.initialized = true;
             Vector3 target = (breeze + root.right * (.29f * Mathf.Sin(time * 2.76f + j.phase)))
                 * (scale * p.breeze * softness * windGain);
-            if (driven)
+            bool panel = p.group == Group.Hem || p.group == Group.Train;
+            if (driven && panel)
+            {
+                // A fully hanging panel can still give slightly under tension.
+                // Share the slide between sockets without scaling any bone.
+                float down = Mathf.Max(0, -Vector3.Dot(panelPull, root.up));
+                target -= root.up * (j.follow * .023f * scale * down / (down + .10f * scale));
+            }
+            else if (driven)
             {
                 target = Vector3.ClampMagnitude(pull * j.follow, p.travel * scale);
                 // An axial lift bends fabric out of the body instead of folding
@@ -319,6 +374,8 @@ internal sealed class OutfitDynamics
             var goal = Vector3.Lerp(j.rest + j.offset, pivot + baseArm + j.offset, driven ? .12f : .29f);
             var start = pivot + shift;
             var direction = goal - start;
+            if (panel && (driven || j.fold.sqrMagnitude > 1e-10f || j.foldSpeed.sqrMagnitude > 1e-8f))
+                direction = Fold(j, arm, panelPull, reference, scale, steps, h) + j.offset - shift;
             if (direction.sqrMagnitude < 1e-10f) direction = baseArm;
             for (int pass = 0; pass < 2; pass++)
             {

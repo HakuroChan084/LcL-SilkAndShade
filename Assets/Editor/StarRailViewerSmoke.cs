@@ -193,7 +193,7 @@ public static class StarRailViewerSmoke
         Debug.Log("SHARED_SCENE_UI PASS");
     }
 
-    static void TestDrag(StarRailWardrobeActor actor, Camera camera)
+    internal static void TestDrag(StarRailWardrobeActor actor, Camera camera)
     {
         var renderer = actor.fabricRenderers[0];
         var mesh = renderer.sharedMesh;

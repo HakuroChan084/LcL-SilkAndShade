@@ -17,15 +17,35 @@ public sealed class CharacterDrag
     Vector3 gripLocal, origin, goal, delta, velocity;
     bool held;
     float weight;
-    public bool Held => held;
+    public bool Held => held || Bodice?.Held == true;
     StockingSurface.Hit contact;
     public Vector3 Contact => contact.part.Contact(contact.triangle,contact.bary);
     public bool CanPin => skirt != null && skirt.Held && skirt.Count < 4;
     readonly OutfitDynamics outfit;
+    internal BodiceMotion Bodice { get; private set; }
     internal float OutfitWind { get; set; }
     internal bool HasOutfit => outfit != null;
-    internal bool CanGrabOutfit(StockingSurface.Hit hit) => outfit != null && outfit.CanGrab(hit);
-    internal void ResetOutfit() => outfit?.Reset();
+    internal bool CanGrabGarment(StockingSurface.Hit hit) => !ShowingTPose &&
+        ((skirt != null && CanGrab(hit.region)) || Bodice?.CanGrab(hit) == true || outfit?.CanGrab(hit) == true);
+    internal void ResetOutfit()
+    {
+        outfit?.Reset();
+        Bodice?.Reset();
+    }
+
+    internal void BindBodice(StockingSurface surface)
+    {
+        if (skirt != null)
+        {
+            Bodice = new BodiceMotion(root, bones["Chest"], 1.16f, .115f, 27);
+            Bodice.Bind(surface.body, true);
+            Bodice.Bind(surface.hair);
+        }
+        else if (outfit != null)
+        {
+            Bodice = new BodiceMotion(root, bones["Bip001 Spine2"], bones["+Breast L A01"], bones["+Breast R A01"], surface.body);
+        }
+    }
 
     sealed class Chain
     {
@@ -100,6 +120,7 @@ public sealed class CharacterDrag
     public void ToggleTPose()
     {
         BeforeAnimation();
+        Bodice?.Reset();
         Release();
         weight = 0;
         delta = goal = velocity = Vector3.zero;
@@ -132,6 +153,13 @@ public sealed class CharacterDrag
 
     public void Begin(StockingSurface.Hit hit)
     {
+        // A local press is not a whole-body pull. In particular it must not
+        // brace the skirt or resume the last sleeve's movement.
+        if (!ShowingTPose && (skirt == null || !CanGrab(hit.region)) && Bodice?.TryBegin(hit) == true)
+        {
+            contact = hit;
+            return;
+        }
         if (outfit != null)
         {
             held = outfit.Begin(hit);
@@ -162,6 +190,7 @@ public sealed class CharacterDrag
 
     public void Drag(Vector3 worldDelta)
     {
+        if (Bodice?.Held == true) { Bodice.Drag(worldDelta); return; }
         if (outfit != null) { outfit.Drag(worldDelta); return; }
         if (skirt.Held)
         {
@@ -182,6 +211,7 @@ public sealed class CharacterDrag
 
     public void Release()
     {
+        Bodice?.Release();
         held = false;
         goal = Vector3.zero;
         outfit?.Release();
@@ -204,6 +234,7 @@ public sealed class CharacterDrag
         if (skirt == null)
         {
             stockingLegs.Apply(this,dt);
+            Bodice?.Tick(dt, this);
             outfit?.Tick(this, dt, OutfitWind);
             return;
         }
@@ -271,6 +302,7 @@ public sealed class CharacterDrag
         }
 
         bool bracing = stockingLegs.Apply(this, dt);
+        Bodice?.Tick(dt, this);
         skirt.Tick(dt, bracing || (weight > 0 && !skirt.Held));
         ribbons.Tick(this, ribbonDt > 0 ? ribbonDt : dt, skirt.Wind, delta);
     }

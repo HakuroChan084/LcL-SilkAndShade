@@ -50,6 +50,7 @@ public sealed class StockingInteraction : IDisposable
     {
         this.camera = camera;
         this.surface = surface;
+        character.BindBodice(surface);
         patch = new StockingPatch(surface, damage);
         glove = new PinchGlove();
         yarn = new TornYarn(surface, damage);
@@ -95,8 +96,7 @@ public sealed class StockingInteraction : IDisposable
 
     public bool CanGrab(StockingSurface.Hit hit)
     {
-        return (fabricVisible && (hit.hem || hit.cloth)) || body.CanGrabOutfit(hit)
-            || (body.skirt != null && !body.ShowingTPose && CharacterDrag.CanGrab(hit.region));
+        return (fabricVisible && (hit.hem || hit.cloth)) || body.CanGrabGarment(hit);
     }
 
     public void Pin()
@@ -122,17 +122,22 @@ public sealed class StockingInteraction : IDisposable
         return dragPlane.Raycast(ray, out float d) ? ray.GetPoint(d) : start;
     }
 
+    internal void BeginPointer(Vector2 pixel, float separation = 0)
+    {
+        glove.FaceContact(camera, pixel, separation, true);
+        glove.Begin(pixel);
+        origin = last = pixel;
+        direction = Vector2.zero;
+        hovering = false;
+    }
+
     public void Begin(StockingSurface.Hit hit, Vector2 pixel)
     {
         if (!CanGrab(hit))
             return;
 
         bool stocking = hit.hem || hit.cloth;
-        glove.FaceContact(camera,pixel,stocking ? patch.ScreenSeparation(camera,hit) : 0,true);
-        glove.Begin(pixel);
-        origin = last = pixel;
-        direction = Vector2.zero;
-        hovering = false;
+        BeginPointer(pixel, stocking ? patch.ScreenSeparation(camera,hit) : 0);
         dragPlane = new Plane(camera.transform.forward, hit.world);
         start = PlanePoint(pixel);
         if (hit.hem)
@@ -251,23 +256,30 @@ public sealed class StockingInteraction : IDisposable
         yarn.Update(dt, patch);
     }
 
-    void UpdatePointer(Vector2 pixel, bool allowHover, float dt)
+    internal void UpdatePointer(Vector2 pixel, bool allowHover, float dt, StarRailWardrobeActor captured = null)
     {
-        if (suppressGlove || !allowHover || patch.Active || body.Held || hem.Held)
+        bool fitted = captured && captured.HoldingBodice;
+        if (suppressGlove || !allowHover || fitted || (!captured && (patch.Active || body.Held || hem.Held)))
             hovering = false;
         else if (Time.unscaledTime >= nextHover)
         {
-            var hit=Pick(pixel);
-            hovering=CanGrab(hit);
+            var hit = captured ? default : Pick(pixel);
+            hovering = captured ? captured.HoverBodice(camera, pixel) : CanGrab(hit);
             if (hovering) glove.FaceContact(camera,pixel,(hit.hem || hit.cloth) ? patch.ScreenSeparation(camera,hit) : 0,false);
             nextHover = Time.unscaledTime + .055f;
         }
 
         panel?.Tick();
-        bool gripping = hem.Held || body.Held || patch.Pinched;
+        bool gripping = captured ? fitted : hem.Held || body.Held || patch.Pinched;
         bool show = !suppressGlove && (gripping || hovering);
-        Vector3 pin = hem.Held ? (Vector3)hem.HandPixel : body.Held ? camera.WorldToScreenPoint(body.Contact) :
-            patch.Pinched ? camera.WorldToScreenPoint(patch.Pin) : (Vector3)pixel;
+        Vector3 pin = pixel;
+        if (fitted)
+        {
+            pin = camera.WorldToScreenPoint(captured.BodiceContact);
+            direction = pixel - origin;
+        }
+        else if (gripping)
+            pin = hem.Held ? (Vector3)hem.HandPixel : camera.WorldToScreenPoint(body.Held ? body.Contact : patch.Pin);
         glove.Show(camera, pin, show, gripping, direction, dt);
         bool systemPointer = !show && !glove.CoversPointer(pixel);
         if (Cursor.visible != systemPointer)
@@ -283,9 +295,15 @@ public sealed class StockingInteraction : IDisposable
         body.Release();
         body.ResetOutfit();
         if (fabricVisible) patch.Stop();
-        glove.Hide();
         audio.Cancel();
+        HidePointer();
+    }
+
+    internal void HidePointer()
+    {
+        glove.Hide();
         hovering = false;
+        nextHover = 0;
         Cursor.visible = true;
     }
 
@@ -312,6 +330,7 @@ public sealed class StockingInteraction : IDisposable
         hem.Release(true);
         Cursor.visible = true;
         yarn.Dispose();
+        body.Bodice?.Dispose();
         patch.Dispose();
         damage.Dispose();
         glove.Dispose();

@@ -5,11 +5,12 @@ using UnityEngine.Rendering;
 
 public sealed class StockingPatch : IDisposable
 {
-    const float SkinGap = .00048f;
-    const float Step = 1f / 120f;
+    internal const float SkinGap = .00048f;
+    const int Frequency = 120;
+    const float Step = 1f / Frequency;
     struct Node
     {
-        public int triangle;
+        public int triangle, sourceVertex;
         public float along, spring, drag, crease;
         public Vector3 bind, bary, rest, normal, offset, velocity, force, renderNormal, restNormal, position, neighbourOffset;
         public float influence, grip, area, restArea, extension, failure, load, neighbourWeight, travel, contact;
@@ -79,7 +80,8 @@ public sealed class StockingPatch : IDisposable
     Node[] nodes = new Node[1024];
     Edge[] edges = new Edge[4096];
     int count, edgeCount;
-    float radius, clock, elapsed, limit, lift, strain, release;
+    double pendingSteps;
+    float radius, elapsed, limit, lift, strain, release;
     float lastPullDistance, loadingRate;
     Vector3 pull, actualPin;
     // One small source-chart field decides whether a course belongs to the
@@ -484,6 +486,7 @@ public sealed class StockingPatch : IDisposable
                     nodes[index] = new Node
                     {
                         triangle = i,
+                        sourceVertex = w.Equals(Vector3.right) ? a : w.Equals(Vector3.up) ? b : w.Equals(Vector3.forward) ? c : -1,
                         bind = p,
                         bary = w,
                         hole = damage.Open(bind),
@@ -526,7 +529,7 @@ public sealed class StockingPatch : IDisposable
         PrepareTransfer();
         Held = true;
         patch.SetActive(true);
-        clock = elapsed = 0;
+        pendingSteps = elapsed = 0;
         // The interaction update follows the animated body and solves this frame.
         // Running it here too doubled the first frame's skinning and mesh uploads.
     }
@@ -666,53 +669,67 @@ public sealed class StockingPatch : IDisposable
 
     struct SkinSample : IEquatable<SkinSample>
     {
-        public Matrix4x4 transform;
         public Vector2 hemOffsets;
         public Vector4 hemGrip;
         public HosieryStyle style;
         public float release, rise, compression, top;
-        public int generation, revision;
-        public bool hasHem;
+        public int revision;
+        public bool hasHem, staticPose;
         public bool Equals(SkinSample other) =>
-            transform.Equals(other.transform) && hemOffsets.Equals(other.hemOffsets) &&
+            staticPose == other.staticPose && hemOffsets.Equals(other.hemOffsets) &&
             hemGrip.Equals(other.hemGrip) && ReferenceEquals(style, other.style) &&
             release == other.release && rise == other.rise && compression == other.compression &&
-            top == other.top && generation == other.generation && revision == other.revision &&
+            top == other.top && revision == other.revision &&
             hasHem == other.hasHem;
     }
-    bool staticSkinReady;
+    bool skinReady;
+    int sampleStamp;
     SkinSample sampledSkin;
 
     public void Follow(bool staticPose = false)
     {
-        // Cache only fixed skin inputs, including stable old tears. The cloth
-        // solver and pointer response still run every frame. Recovery and pose
-        // changes always resample; a relaxing hem also invalidates intact cloth.
-        bool canCache = staticPose && Held && !rupturing;
+        // The leg can be stationary even outside pose preview. Compare the
+        // actual skinning inputs, never a time or motion tolerance.
+        bool canCache = Held && !rupturing;
         SkinSample current = default;
         if (canCache)
         {
             var style = damage.Style;
             current = new SkinSample
             {
-                transform = surface.Space.localToWorldMatrix,
+                staticPose = staticPose,
                 hemOffsets = hemOffsets, hemGrip = hemGrip, style = style,
-                release = release, rise = style.Rise, compression = style.Compression,
+                release = damage.Count == 0 ? 0 : release, rise = style.Rise, compression = style.Compression,
                 top = style.Top, hasHem = style.HasHem,
-                generation = generation, revision = damage.Revision
+                revision = damage.Revision
             };
-            if (staticSkinReady && sampledSkin.Equals(current)) return;
+            if (skinReady && sampledSkin.Equals(current) && surface.body.MatchesLegSample(sampleStamp)) return;
         }
-        staticSkinReady = false;
+        skinReady = fixedPoint = false;
 
-        surface.body.BeginSample();
-        foreach (int tileId in selectedTiles)
-            surface.body.SampleTriangle(surface.grid.GetTile(tileId).triangle);
+        var body = surface.body;
+        body.BeginSample();
+        // A seam may weld the picked triangle to a different UV island. Keep
+        // its own three corners current for Anchor and Normal.
+        body.SampleTriangle(hit.triangle);
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
-            n.rest = surface.Point(n.triangle, n.bary, surface.body.positions);
-            n.normal = surface.Point(n.triangle, n.bary, surface.body.normals).normalized;
+            // The shipped single-division grids consist entirely of corners.
+            if (n.sourceVertex >= 0)
+            {
+                body.Skin(n.sourceVertex);
+                n.rest = body.positions[n.sourceVertex];
+                n.normal = body.normals[n.sourceVertex].normalized;
+            }
+            else
+            {
+                body.SampleTriangle(n.triangle);
+                n.rest = surface.Point(n.triangle, n.bary, body.positions);
+                n.normal = surface.Point(n.triangle, n.bary, body.normals).normalized;
+            }
+            n.restNormal = Vector3.zero;
+            n.restArea = 0;
         }
 
         for (int i = 0; i < edgeCount; i++)
@@ -722,11 +739,24 @@ public sealed class StockingPatch : IDisposable
             e.length = e.rest.magnitude;
             e.inverseLength = 1f / Mathf.Max(e.length, .0005f);
         }
+        // Rest areas and geometric contact normals depend on the posed skin,
+        // not on the spring state or the current hand displacement.
+        for (int i = 0; i < triangles.Count; i += 3)
+        {
+            ref Node a = ref nodes[nodeForVertex[triangles[i]]];
+            ref Node b = ref nodes[nodeForVertex[triangles[i + 1]]];
+            ref Node c = ref nodes[nodeForVertex[triangles[i + 2]]];
+            float area = Accumulate(a.rest, b.rest, c.rest, ref a.restNormal, ref b.restNormal, ref c.restNormal);
+            a.restArea += area;
+            b.restArea += area;
+            c.restArea += area;
+        }
         // Commit after sampling, never after Tick/Sync has advanced the skin.
         if (canCache)
         {
+            sampleStamp = body.SampleGeneration;
             sampledSkin = current;
-            staticSkinReady = true;
+            skinReady = true;
         }
     }
 
@@ -786,14 +816,14 @@ public sealed class StockingPatch : IDisposable
 
     public void Release()
     {
-        staticSkinReady = false;
+        skinReady = fixedPoint = false;
         Held = false;
         elapsed = 0;
     }
 
     public void Stop()
     {
-        staticSkinReady = false;
+        skinReady = fixedPoint = false;
         Held = false;
         rupturing = false;
         release = lift = Tension = strain = 0;
@@ -806,22 +836,34 @@ public sealed class StockingPatch : IDisposable
         Sync();
     }
 
-    readonly Vector3[, ] joints = new Vector3[2, 3];
+    readonly Vector3[] joints = new Vector3[3];
     readonly Vector3[] lower = new Vector3[2], upper = new Vector3[2];
-    Vector3 OutsideLeg(Vector3 p, int side, int segment)
+    internal static Vector3 OutsideLeg(Vector3 p, Vector3 a, Vector3 b, int segment)
     {
-        Vector3 a = joints[side, segment], axis = joints[side, segment + 1] - a;
-        float t = Mathf.Clamp01(Vector3.Dot(p - a, axis) / axis.sqrMagnitude);
+        Vector3 axis = b - a;
+        float lengthSq = axis.sqrMagnitude;
+        float t = lengthSq > 1e-12f ? Mathf.Clamp01(Vector3.Dot(p - a, axis) / lengthSq) : 0;
         Vector3 center = a + t * axis, d = p - center;
         float r = segment == 0 ? Mathf.Lerp(.057f, .034f, t) : Mathf.Lerp(.033f, .018f, t) + .012f * 4 * t * (1 - t);
-        return d.sqrMagnitude < r * r ? center + d.normalized * r : p;
+        if (d.sqrMagnitude >= r * r) return p;
+        // Unity normalizes tiny vectors to zero. On the centreline choose a
+        // perpendicular explicitly; a collapsed segment is a sphere.
+        if (d.sqrMagnitude <= 1e-10f)
+        {
+            if (lengthSq <= 1e-12f) return center + Vector3.right * r;
+            axis /= Mathf.Sqrt(lengthSq);
+            d = Vector3.Cross(axis, Mathf.Abs(axis.x) < .8f ? Vector3.right : Vector3.up);
+        }
+        return center + d.normalized * r;
     }
 
-    void Simulate()
+    bool fixedPoint;
+    Vector3 fixedPull;
+    float fixedTension, strainTarget;
+
+    void Simulate(float time)
     {
         float elasticity = damage.Style.elasticity;
-        float time = elapsed - clock + Step;
-        int opposite = hit.bind.w > 0 ? 0 : 1;
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
@@ -865,7 +907,9 @@ public sealed class StockingPatch : IDisposable
             b.force.z -= fz;
         }
 
-        strain = Mathf.Lerp(strain, Mathf.Clamp01(peakStretch * .4f), .14f);
+        strainTarget = Mathf.Clamp01(peakStretch * .4f);
+        strain = Mathf.Lerp(strain, strainTarget, .14f);
+        bool unchanged = Held;
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
@@ -883,12 +927,14 @@ public sealed class StockingPatch : IDisposable
             // Most samples cannot reach the opposite leg. Avoid passing vectors
             // across two function boundaries unless a capsule box contains p.
             if (p.x >= lower[0].x && p.x <= upper[0].x && p.y >= lower[0].y && p.y <= upper[0].y && p.z >= lower[0].z && p.z <= upper[0].z)
-                p = OutsideLeg(p, opposite, 0);
+                p = OutsideLeg(p, joints[0], joints[1], 0);
             if (p.x >= lower[1].x && p.x <= upper[1].x && p.y >= lower[1].y && p.y <= upper[1].y && p.z >= lower[1].z && p.z <= upper[1].z)
-                p = OutsideLeg(p, opposite, 1);
+                p = OutsideLeg(p, joints[1], joints[2], 1);
             next.x = (p.x - n.rest.x) * n.contact;
             next.y = (p.y - n.rest.y) * n.contact;
             next.z = (p.z - n.rest.z) * n.contact;
+            if (unchanged && (!next.Equals(n.offset) || !n.velocity.Equals(Vector3.zero)))
+                unchanged = false;
             n.velocity.x = (next.x - n.offset.x) / Step;
             n.velocity.y = (next.y - n.offset.y) / Step;
             n.velocity.z = (next.z - n.offset.z) / Step;
@@ -902,19 +948,25 @@ public sealed class StockingPatch : IDisposable
             }
             n.offset = next;
         }
+        fixedPoint = unchanged;
+        if (unchanged)
+        {
+            fixedPull = pull;
+            fixedTension = Tension;
+        }
     }
 
     // The spring constraint precedes wrinkle generation and smoothing. Sliding
     // along an authored normal's tangent can still cut into the real surface.
     // Correct the final mesh only: don't feed this clearance into spring energy,
     // the tear threshold or the next frame's hand displacement.
-    static void ResolveContact(ref Node n)
+    internal static void ResolveContact(ref Vector3 position, in Vector3 rest, in Vector3 authored, in Vector3 geometric)
     {
-        float areaSq = n.restNormal.sqrMagnitude;
+        float areaSq = geometric.sqrMagnitude;
         if (areaSq < 1e-20f) return;
-        Vector3 normal = n.restNormal / Mathf.Sqrt(areaSq);
-        if (Vector3.Dot(normal, n.normal) < 0) normal = -normal;
-        Vector3 motion = n.position - n.rest - n.normal * SkinGap;
+        Vector3 normal = geometric / Mathf.Sqrt(areaSq);
+        if (Vector3.Dot(normal, authored) < 0) normal = -normal;
+        Vector3 motion = position - rest - authored * SkinGap;
         float height = Vector3.Dot(motion, normal);
         // A small allowance for local curvature grows with tangential travel.
         // It vanishes at rest and never inflates already lifted fabric.
@@ -923,7 +975,7 @@ public sealed class StockingPatch : IDisposable
         if (height >= 0 && height * height >= slope * slope * lateralSq) return;
         float clearance = Mathf.Min(.002f, slope * Mathf.Sqrt(Mathf.Max(0, lateralSq)));
         if (height < clearance)
-            n.position += normal * (clearance - height);
+            position += normal * (clearance - height);
     }
 
     // Adjacent triangles share welded nodes. Accumulate the area-weighted normal
@@ -952,6 +1004,16 @@ public sealed class StockingPatch : IDisposable
         return normal + (cross + Vector3.Cross(axis, cross) / sum) / product;
     }
 
+    // Retain only fractional steps under load. Reconstructing a capped time
+    // in float and subtracting Step can round a 50 ms hold up to four steps.
+    internal static int ConsumeSteps(ref double pending, float dt, bool held)
+    {
+        pending += (double)dt * Frequency;
+        int due = (int)pending;
+        pending -= due;
+        return Math.Min(due, held ? 3 : 6);
+    }
+
     public void Tick(float dt)
     {
         if (!Active)
@@ -964,20 +1026,36 @@ public sealed class StockingPatch : IDisposable
             return;
         }
 
-        for (int s = 0; s < 2; s++)
-            for (int j = 0; j < 3; j++)
-                joints[s, j] = surface.Space.InverseTransformPoint(legs[s, j].position);
         int opposite = hit.bind.w > 0 ? 0 : 1;
+        for (int j = 0; j < 3; j++)
+        {
+            var point = surface.Space.InverseTransformPoint(legs[opposite, j].position);
+            if (!point.Equals(joints[j])) fixedPoint = false;
+            joints[j] = point;
+        }
+        int steps = ConsumeSteps(ref pendingSteps, dt, Held);
+        Vector3 anchor = surface.Point(hit.triangle, hit.bary, surface.body.positions);
+        Vector3 axis = surface.Point(hit.triangle, hit.bary, surface.body.normals).normalized;
+        // An exact fixed point of a held step repeats indefinitely with the
+        // same inputs. Keep the scalar clocks, pressure and shader state live.
+        if (fixedPoint && pull.Equals(fixedPull) && Tension == fixedTension)
+        {
+            for (int i = 0; i < steps; i++)
+                strain = Mathf.Lerp(strain, strainTarget, .14f);
+            lift = Mathf.Clamp01(elapsed * 22);
+            UpdateRelease(anchor, axis, dt);
+            Sync();
+            return;
+        }
+        fixedPoint = false;
         for (int j = 0; j < 2; j++)
         {
-            var bounds = new Bounds(joints[opposite, j], Vector3.zero);
-            bounds.Encapsulate(joints[opposite, j + 1]);
+            var bounds = new Bounds(joints[j], Vector3.zero);
+            bounds.Encapsulate(joints[j + 1]);
             bounds.Expand(.116f); // Twice the maximum capsule radius.
             lower[j] = bounds.min;
             upper[j] = bounds.max;
         }
-        Vector3 anchor = surface.Point(hit.triangle, hit.bary, surface.body.positions);
-        Vector3 axis = surface.Point(hit.triangle, hit.bary, surface.body.normals).normalized;
         Vector3 direction = Vector3.ProjectOnPlane(pull, axis).normalized;
         Vector3 across = Vector3.Cross(axis, direction);
         for (int i = 0; i < count; i++)
@@ -991,17 +1069,9 @@ public sealed class StockingPatch : IDisposable
             n.travel = Mathf.Lerp(Mathf.Clamp01(falloff * (1 + .28f * along)), 1, n.grip);
         }
 
-        // Keep dragging responsive on slow frames. Release needs the full budget
-        // so the yarn failure times stay aligned with the recoil and sound.
-        clock += dt;
-        int budget = Held ? 3 : 6;
-        if (clock >= Step * (budget + 1))
-            clock = Step * budget + clock % Step;
-        while (clock >= Step)
-        {
-            Simulate();
-            clock -= Step;
-        }
+        // Run the newest steps in order so rupture ages follow the recoil.
+        for (int i = steps - 1; i >= 0; i--)
+            Simulate(elapsed - (float)((pendingSteps + i) / Frequency));
 
         float recovery = Mathf.Max(0, elapsed - (rupturing ? .15f : 0));
         if (!Held && recovery > 0)
@@ -1010,8 +1080,8 @@ public sealed class StockingPatch : IDisposable
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
-            n.renderNormal = n.restNormal = n.neighbourOffset = Vector3.zero;
-            n.area = n.restArea = 0;
+            n.renderNormal = n.neighbourOffset = Vector3.zero;
+            n.area = 0;
             n.neighbourWeight = 0;
             if (n.influence <= 0)
             {
@@ -1058,26 +1128,12 @@ public sealed class StockingPatch : IDisposable
             b.neighbourWeight += weight;
         }
 
-        // Reuse the area normals needed for shading to measure contact against
-        // the posed triangles, independent of the artist's smoothed normals.
-        for (int i = 0; i < triangles.Count; i += 3)
-        {
-            int a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
-            ref Node na = ref nodes[nodeForVertex[a]];
-            ref Node nb = ref nodes[nodeForVertex[b]];
-            ref Node nc = ref nodes[nodeForVertex[c]];
-            float restArea = Accumulate(na.rest, nb.rest, nc.rest, ref na.restNormal, ref nb.restNormal, ref nc.restNormal);
-            na.restArea += restArea;
-            nb.restArea += restArea;
-            nc.restArea += restArea;
-        }
-
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
             if (n.neighbourWeight > 0)
                 n.position += n.neighbourOffset * (.46f * n.contact * (1 - n.grip) / n.neighbourWeight);
-            if (n.influence > 0) ResolveContact(ref n);
+            if (n.influence > 0) ResolveContact(ref n.position, n.rest, n.normal, n.restNormal);
         }
 
         // Return the geometry before releasing its source coverage. This also
@@ -1118,14 +1174,47 @@ public sealed class StockingPatch : IDisposable
                 deformed = Transport(n.restNormal, n.renderNormal, n.normal);
             n.renderNormal = Vector3.Lerp(n.normal, deformed, Mathf.Clamp01(n.influence * 4)).normalized;
             n.extension = Mathf.Clamp01(1 - n.restArea / Mathf.Max(n.area, .00000001f));
-            actualPin += (n.rest + n.offset) * n.grip;
-            total += n.grip;
+            if (n.grip > 0)
+            {
+                actualPin += (n.rest + n.offset) * n.grip;
+                total += n.grip;
+            }
         }
 
         actualPin = total > 0 ? actualPin / total : anchor;
 
-        // Use the solved separation, so a stationary click leaves the old
-        // indentation intact and pressure returns as the cloth springs back.
+        UpdateRelease(anchor, axis, dt);
+        // Compute the exact bounds while writing the stream instead of asking
+        // Unity to traverse the vertex buffer again after upload.
+        Vector3 min = nodes[0].position, max = min;
+        for (int i = 0; i < moving.Count; i++)
+        {
+            ref Node n = ref nodes[nodeForVertex[i]];
+            var vertex = moving[i];
+            Vector3 p = vertex.position = n.position;
+            if (p.x < min.x) min.x = p.x;
+            if (p.y < min.y) min.y = p.y;
+            if (p.z < min.z) min.z = p.z;
+            if (p.x > max.x) max.x = p.x;
+            if (p.y > max.y) max.y = p.y;
+            if (p.z > max.z) max.z = p.z;
+            vertex.normal = n.renderNormal;
+            vertex.color.b = n.extension;
+            vertex.color.a = n.crease;
+            moving[i] = vertex;
+        }
+        mesh.SetVertexBufferData(moving, 0, 0, moving.Count, 0, MeshUpdateFlags.DontRecalculateBounds);
+        Bounds meshBounds = default;
+        meshBounds.SetMinMax(min, max);
+        mesh.bounds = meshBounds;
+        UpdateTransfer();
+        Sync();
+    }
+
+    // Use the solved separation, so a stationary click leaves the old
+    // indentation intact and pressure returns as the cloth springs back.
+    void UpdateRelease(Vector3 anchor, Vector3 axis, float dt)
+    {
         Vector3 travel = actualPin - anchor;
         float separation = Mathf.Max(0, Vector3.Dot(travel, axis));
         float clearance = Mathf.Lerp(separation, travel.magnitude, .42f);
@@ -1135,20 +1224,6 @@ public sealed class StockingPatch : IDisposable
         release = Mathf.Lerp(release, targetRelease, 1 - Mathf.Exp(-rate * dt));
         if (Mathf.Abs(release - targetRelease) < .0005f)
             release = targetRelease;
-        for (int i = 0; i < moving.Count; i++)
-        {
-            ref Node n = ref nodes[nodeForVertex[i]];
-            var vertex = moving[i];
-            vertex.position = n.position;
-            vertex.normal = n.renderNormal;
-            vertex.color.b = n.extension;
-            vertex.color.a = n.crease;
-            moving[i] = vertex;
-        }
-        mesh.SetVertexBufferData(moving, 0, 0, moving.Count, 0, MeshUpdateFlags.DontRecalculateBounds);
-        mesh.RecalculateBounds();
-        UpdateTransfer();
-        Sync();
     }
 
     public void Dispose()

@@ -37,8 +37,12 @@ public static class YaeMikoViewerSmoke
         Run();
     }
 
-    public static void Run()
+    public static void Run() => Start(false);
+    public static void Motion() => Start(true);
+
+    static void Start(bool motion)
     {
+        SessionState.SetBool(Key+".motion",motion);
         WardrobeMaterialAudit.Run();
         SessionState.SetBool(Key+".previousOptions",EditorSettings.enterPlayModeOptionsEnabled);
         EditorSettings.enterPlayModeOptionsEnabled=false;
@@ -66,6 +70,11 @@ public static class YaeMikoViewerSmoke
             var controller=UnityEngine.Object.FindObjectOfType<CameraController>();
             Require(controller,"Camera controller missing");
             var roster=GameObject.Find("CharacterRoster");
+            if (SessionState.GetBool(Key+".motion", false))
+            {
+                MotionStep(controller, roster);
+                return;
+            }
             if(stage==0)
             {
                 Require(roster&&roster.GetComponentsInChildren<Button>().Length==4,"Four-character roster missing");
@@ -173,6 +182,291 @@ public static class YaeMikoViewerSmoke
         }
         catch(Exception ex){Debug.LogException(ex);Finish(1);}
     }
+    static readonly string[] motionRoster = { "Keqing", "YaeMiko", "HuangQuan", "JinLiu", "Keqing" };
+    static int motionFailures;
+
+    static void MotionStep(CameraController controller, GameObject roster)
+    {
+        if (Time.frameCount < frame + 5) return;
+        var actor = UnityEngine.Object.FindObjectOfType<StarRailWardrobeActor>();
+        string id = motionRoster[stage];
+        if (id == "Keqing" ? actor != null : !actor || actor.characterId != id) return;
+        if (stage == motionRoster.Length - 1)
+        {
+            Require(motionFailures == 0, "Motion failures: " + motionFailures);
+            Debug.Log("MOTION_PASS");
+            Finish(0);
+            return;
+        }
+        if (actor && actor.Idle) actor.ToggleIdle();
+        camera = controller.GetComponent<Camera>();
+        var root = actor ? actor.transform : controller.rotateObject.Find("keQing2");
+        var cloth = actor ? actor.Stockings : (StockingInteraction)typeof(CameraController)
+            .GetField("fabric", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(controller);
+        if (id == "YaeMiko")
+        {
+            TestPanels(actor);
+            TestOutfit(actor, camera);
+        }
+        TestInertia(id, root, actor, cloth);
+        TestBodice(controller, id, root, actor, cloth);
+        frame = Time.frameCount;
+        roster.transform.Find(motionRoster[++stage]).GetComponent<Button>().onClick.Invoke();
+    }
+
+    static void TestPanels(StarRailWardrobeActor actor)
+    {
+        var cloth = actor.Stockings;
+        var skin = actor.fabricRenderers[0];
+        var bones = skin.bones;
+        var weights = skin.sharedMesh.boneWeights;
+        var pose = new Mesh();
+        var prior = camera.targetTexture;
+        var screen = RenderTexture.GetTemporary(960, 720, 24);
+        var home = new Pose(camera.transform.position, camera.transform.rotation);
+        bool previousRecalculation = skin.forceMatrixRecalculationPerRender;
+        var output = Path.Combine("Logs", Environment.GetEnvironmentVariable("SILK_MOTION_CASE") ?? "motion");
+        Directory.CreateDirectory(output);
+        try
+        {
+            camera.targetTexture = screen;
+            skin.forceMatrixRecalculationPerRender = true;
+            actor.SelectStyle(-1);
+            Vector3 focus = actor.transform.position + Vector3.up * 1.01f;
+            camera.transform.position = focus - camera.transform.forward * (.51f / Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * .5f));
+            camera.Render();
+            skin.BakeMesh(pose);
+            var points = pose.vertices;
+            foreach (string side in new[] { "L", "R" })
+            {
+                int index = Array.FindIndex(bones, t => t && t.name == "+HemF "+side+" C02");
+                Require(index >= 0, "Missing front hem");
+                var targets = Enumerable.Range(0, points.Length)
+                    .Where(i => weights[i].boneIndex0 == index && weights[i].weight0 > .8f)
+                    .OrderBy(i => skin.transform.TransformPoint(points[i]).y);
+                Vector2 pixel = default;
+                StockingSurface.Hit hit = default;
+                foreach (var i in targets)
+                {
+                    Vector3 world = skin.transform.TransformPoint(points[i]);
+                    pixel = camera.WorldToScreenPoint(world);
+                    hit = cloth.Pick(pixel);
+                    if (cloth.CanGrab(hit) && !hit.cloth && !hit.hem && Vector3.Distance(hit.world,world) < .003f &&
+                        actor.TryBegin(camera,pixel) && cloth.body.Held) break;
+                }
+                Require(cloth.body.Held, "No accessible front hem "+side);
+                void Step(float dt) { actor.Tick(dt); cloth.body.Tick(dt); }
+                var goal = hit.world + Vector3.up * .29f + camera.transform.right * (side == "L" ? .08f : -.08f);
+                var end = (Vector2)camera.WorldToScreenPoint(goal);
+                if (side == "L") Capture(camera, "rest", 960, 720, output);
+                for (int i = 1; i <= 32; ++i)
+                {
+                    actor.Drag(Vector2.Lerp(pixel,end,i/16f),true);
+                    Step(1f/60);
+                }
+                var moved = cloth.body.Contact - hit.world;
+                Capture(camera, "lift-"+side, 960, 720, output);
+                Require(Vector3.Dot(moved, actor.transform.forward) > .03f, "Hem folded inward");
+                // Reverse direction without releasing, then lift along the
+                // hanging axis. Both used to run into the same short travel cap.
+                float sign = side == "L" ? 1 : -1;
+                var across = camera.WorldToScreenPoint(hit.world - camera.transform.right * (sign * .18f));
+                actor.Drag(across, true);
+                for (int i = 0; i < 18; ++i) Step(1f/30);
+                var lateral = Vector3.Dot(cloth.body.Contact - hit.world, camera.transform.right);
+                Require(-sign * lateral > .065f, "Hem did not reverse with the pointer");
+                actor.Drag(camera.WorldToScreenPoint(hit.world - Vector3.up * .17f), true);
+                for (int i = 0; i < 24; ++i) Step(1f/60);
+                float down = hit.world.y - cloth.body.Contact.y;
+                Require(down > .002f && down < .035f, "Unexpected panel stretch: " + down);
+                end = camera.WorldToScreenPoint(hit.world + Vector3.up * .27f);
+                actor.Drag(end, true);
+                for (int i = 0; i < 54; ++i) Step(1f/120);
+                var axial = cloth.body.Contact - hit.world;
+                Require(axial.y > .15f && Vector3.Dot(axial,actor.transform.forward) > 0, "Axial lift stalled");
+                actor.Drag(end,false);
+                for (int i = 0; i < 100; ++i) Step(i%2==0 ? .027f : .012f);
+                float error = Vector3.Distance(cloth.body.Contact, hit.world);
+                Debug.Log($"MOTION_HEM {side} grip={pixel:F2} delta={moved:F5} reverse={lateral:F4} down={down:F4} axial={axial.y:F4} recovery={error:F6}");
+                if (!(moved.y > .16f && moved.y < .42f && error < .0025f && !cloth.Held)) motionFailures++;
+                actor.CancelGrip();
+            }
+        }
+        finally
+        {
+            camera.targetTexture = prior;
+            skin.forceMatrixRecalculationPerRender = previousRecalculation;
+            RenderTexture.ReleaseTemporary(screen);
+            camera.transform.SetPositionAndRotation(home.position,home.rotation);
+            UnityEngine.Object.DestroyImmediate(pose);
+        }
+    }
+
+    static void TestInertia(string id, Transform root, StarRailWardrobeActor actor, StockingInteraction cloth)
+    {
+        var skin = actor ? actor.fabricRenderers[0] : root.Find("body").GetComponent<SkinnedMeshRenderer>();
+        var rotation = root.localRotation;
+        var pose = new Mesh();
+        void Step(float dt)
+        {
+            if (actor) actor.Tick(dt); else cloth.body.BeforeAnimation();
+            cloth?.body.Tick(dt);
+        }
+        try
+        {
+            for (int i = 0; i < 60; i++) Step(1f/60);
+            skin.BakeMesh(pose);
+            var rest = pose.vertices;
+            var bind = skin.sharedMesh.vertices;
+            int probe = Enumerable.Range(0,bind.Length)
+                .Where(i => bind[i].y > 1.09f && bind[i].y < 1.30f && Mathf.Abs(bind[i].x) < .10f)
+                .OrderByDescending(i => bind[i].z).First();
+            float Travel()
+            {
+                skin.BakeMesh(pose);
+                return Vector3.Distance(rest[probe],pose.vertices[probe]);
+            }
+            foreach (int fps in new[] { 30, 60, 120 })
+            {
+                float dt = 1f / fps;
+                int count = fps / 5;
+                var from = root.localRotation;
+                for (int i = 1; i <= count; i++)
+                {
+                    root.localRotation = from * Quaternion.Euler(0, (fps == 60 ? 48 : -48) * i / (float)count, 0);
+                    Step(dt);
+                }
+                float turn = Travel();
+                for (int i = 0; i < Mathf.CeilToInt(fps / 12f); i++) Step(dt);
+                float stop = Travel();
+                for (int i = 0; i < fps; i++) Step(dt);
+                float settled = Travel();
+                Debug.Log($"MOTION_BODY {id} {fps}Hz bind={bind[probe]:F4} turn={turn:F6} stop={stop:F6} settled={settled:F6}");
+                if (!(stop > .001f && Mathf.Max(turn,stop) < .035f && settled < .0003f)) motionFailures++;
+            }
+        }
+        finally
+        {
+            root.localRotation = rotation;
+            cloth?.Cancel();
+            UnityEngine.Object.DestroyImmediate(pose);
+        }
+    }
+
+    // Enter at the camera's actual mouse dispatcher, not at the spring. Verify
+    // the rendered mesh, including the rig without dedicated garment bones.
+    static void TestBodice(CameraController controller, string id, Transform root, StarRailWardrobeActor actor, StockingInteraction cloth)
+    {
+        var skin = actor ? actor.fabricRenderers[0] : root.Find("body").GetComponent<SkinnedMeshRenderer>();
+        var pointer = typeof(CameraController).GetMethod("ProcessPointer",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var pose = new Mesh();
+        var prior = camera.targetTexture;
+        var rt = RenderTexture.GetTemporary(960, 720, 24);
+        var rotation = root.localRotation;
+        var recalculate = skin.forceMatrixRecalculationPerRender;
+        void Step(float dt)
+        {
+            if (actor) actor.Tick(dt); else cloth.body.BeforeAnimation();
+            cloth?.body.Tick(dt);
+        }
+        void Mouse(Vector2 p, bool down, bool held, bool ui = false) =>
+            pointer.Invoke(controller, new object[] { p, ui, 0f, down, false, false, held, false, false, null, 1f/60, false });
+        try
+        {
+            camera.targetTexture = rt;
+            skin.forceMatrixRecalculationPerRender = true;
+            controller.CancelPointer();
+            Step(1f / 60);
+            camera.Render();
+            skin.BakeMesh(pose);
+            var rest = pose.vertices;
+            var bind = skin.sharedMesh.vertices;
+            var probes = new int[2];
+            var random = new System.Random(174291);
+            for (int side = 0; side < 2; side++)
+                probes[side] = Enumerable.Range(0, bind.Length)
+                    .Where(i => bind[i].y > 1.09f && bind[i].y < 1.30f && Mathf.Abs(bind[i].x - (side == 0 ? -.055f : .055f)) < .014f)
+                    .OrderByDescending(i => bind[i].z).First();
+            Vector3 Moved(int index) => skin.transform.TransformVector(pose.vertices[index] - rest[index]);
+            for (int side = 0; side < 2; side++)
+            {
+                int pick = probes[side];
+                Vector3 point = skin.transform.TransformPoint(rest[pick]);
+                Vector2 pixel = camera.WorldToScreenPoint(point);
+                Vector2 end = camera.WorldToScreenPoint(point + camera.transform.up * .075f + camera.transform.right * .035f);
+                Mouse(pixel, true, true, true);
+                Mouse(end, false, false);
+                Step(1f/60);
+                skin.BakeMesh(pose);
+                Require(Moved(pick).magnitude < .0001f && Quaternion.Angle(rotation, root.localRotation) < .1f, "UI leaked a grip");
+                Mouse(pixel, true, true);
+                Mouse(pixel, false, false);
+                Step(1f/60);
+                skin.BakeMesh(pose);
+                float tap = Moved(pick).magnitude;
+                Mouse(pixel, true, true);
+                Mouse(end, false, true);
+                for (int i=0; i<18; i++) Step(1f/60);
+                skin.BakeMesh(pose);
+                var moved = Moved(pick);
+                float other = Moved(probes[1-side]).magnitude;
+                float yaw = Quaternion.Angle(rotation,root.localRotation);
+                Mouse(pixel - (end-pixel)*12, false, true);
+                for (int i=0; i<24; i++) Step(i%2 == 0 ? 1f/30 : 1f/120);
+                skin.BakeMesh(pose);
+                var reverse = Moved(pick);
+                Mouse(pixel, false, false);
+                Step(1f/120);
+                skin.BakeMesh(pose);
+                float released = Moved(pick).magnitude;
+                for (int i=0; i<60; i++) Step(1f/60);
+                skin.BakeMesh(pose);
+                float error = Moved(pick).magnitude;
+                Debug.Log($"BODICE_DRAG {id} side={side} pixel={pixel:F2} tap={tap:F5} delta={moved:F5} other={other:F5} reverse={reverse:F5} released={released:F5} settled={error:F6} yaw={yaw:F2}");
+                if (!(tap > .0003f && moved.y > .009f && Vector3.Dot(moved,camera.transform.right) > .002f &&
+                    other < .7f * moved.magnitude && reverse.y < -.009f && reverse.magnitude < .05f &&
+                    released > .005f && error < .0003f && yaw < .1f)) motionFailures++;
+                root.localRotation = rotation;
+                controller.CancelPointer();
+                Step(1f/60);
+                // Off-canvas moves and an interrupted drag must never leave
+                // a captured press, even if the next event is still held.
+                Mouse(pixel, true, true);
+                for (int i = 0; i < 12; i++)
+                {
+                    var p = pixel + new Vector2(random.Next(-1600,1601), random.Next(-1200,1201));
+                    Mouse(p, false, true);
+                    Step(random.Next(4,51) * .001f);
+                    skin.BakeMesh(pose);
+                    Require(Moved(pick).magnitude < .036f, $"Unbounded grip {id} side={side} input={i}");
+                }
+                controller.CancelPointer();
+                Mouse(end, false, true);
+                Step(1f/60);
+                skin.BakeMesh(pose);
+                Require(Moved(pick).magnitude < .0001f && Quaternion.Angle(rotation, root.localRotation) < .1f,
+                    $"Interrupted grip did not clear: {id} side={side}");
+            }
+            if (cloth == null)
+            {
+                int style = actor.StyleIndex;
+                actor.SelectStyle(Array.FindIndex(actor.Styles, x => x.HasHem));
+                try { StarRailViewerSmoke.TestDrag(actor, camera); }
+                finally { actor.SelectStyle(style); }
+            }
+        }
+        finally
+        {
+            controller.CancelPointer();
+            root.localRotation = rotation;
+            camera.targetTexture = prior;
+            skin.forceMatrixRecalculationPerRender = recalculate;
+            RenderTexture.ReleaseTemporary(rt);
+            UnityEngine.Object.DestroyImmediate(pose);
+        }
+    }
+
     // Find exposed points using the same skin and ray query as the player.
     // In particular, the screen centre must not pick the long hair through the face.
     static void TestOutfit(StarRailWardrobeActor actor, Camera view)
@@ -373,7 +667,7 @@ public static class YaeMikoViewerSmoke
         }
         Debug.Log("YAE_FABRIC_RAYCAST PASS both sides, cuff, stretch, tear, undo, repair");
     }
-    static void Capture(Camera camera,string id,int width,int height)
+    static void Capture(Camera camera,string id,int width,int height,string directory="Logs")
     {
         var previous=camera.targetTexture;var active=RenderTexture.active;
         var rt=RenderTexture.GetTemporary(width,height,24,RenderTextureFormat.ARGB32);
@@ -382,7 +676,7 @@ public static class YaeMikoViewerSmoke
         {
             camera.targetTexture=rt;camera.Render();RenderTexture.active=rt;
             tex.ReadPixels(new Rect(0,0,width,height),0,0);tex.Apply();
-            File.WriteAllBytes("Logs/silk-yae-"+id+".png",tex.EncodeToPNG());
+            File.WriteAllBytes(Path.Combine(directory,"silk-yae-"+id+".png"),tex.EncodeToPNG());
         }
         finally{camera.targetTexture=previous;RenderTexture.active=active;RenderTexture.ReleaseTemporary(rt);UnityEngine.Object.Destroy(tex);}
     }

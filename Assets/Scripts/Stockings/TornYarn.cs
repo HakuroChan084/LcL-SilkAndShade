@@ -12,6 +12,7 @@ internal sealed class TornYarn : IDisposable
     readonly StockingSurface surface;
     readonly StockingDamage damage;
     readonly GameObject owner;
+    readonly Bounds yarnBounds;
     // Keep each opening independently uploadable. A distant tear follows its
     // bones without rewriting a single vertex while another patch is moving.
     sealed class Piece
@@ -216,10 +217,28 @@ internal sealed class TornYarn : IDisposable
             layer = source.Space.gameObject.layer
         };
         owner.transform.SetParent(source.Space, false);
+        yarnBounds = YarnBounds(source.body.renderer);
         material = new Material(Resources.Load<Shader>("Stockings/Yarn"));
 #if UNITY_WEBGL && !UNITY_EDITOR
         WarmShader();
 #endif
+    }
+
+    // SkinnedMeshRenderer stores its culling box in root-bone space. The
+    // shader skins the strips in body-local space, as does their MeshRenderer.
+    // Refit all corners once, including rigs whose bone axes are rotated.
+    static Bounds YarnBounds(SkinnedMeshRenderer skin)
+    {
+        var box = skin.localBounds;
+        var root = skin.rootBone;
+        if (!root || root == skin.transform) return box;
+        var toBody = skin.transform.worldToLocalMatrix * root.localToWorldMatrix;
+        var result = new Bounds(toBody.MultiplyPoint3x4(box.center), Vector3.zero);
+        Vector3 lo = box.min, hi = box.max;
+        for (int i = 0; i < 8; i++)
+            result.Encapsulate(toBody.MultiplyPoint3x4(new Vector3(
+                (i & 1) == 0 ? lo.x : hi.x, (i & 2) == 0 ? lo.y : hi.y, (i & 4) == 0 ? lo.z : hi.z)));
+        return result;
     }
 
 #if UNITY_WEBGL && !UNITY_EDITOR
@@ -237,7 +256,7 @@ internal sealed class TornYarn : IDisposable
         mesh.SetUVs(2,new Vector4[3]);
         mesh.SetUVs(3,new[]{Vector4.one*.25f,Vector4.one*.25f,Vector4.one*.25f});
         mesh.triangles=new[]{0,1,2};
-        mesh.bounds=surface.body.renderer.localBounds;
+        mesh.bounds = yarnBounds;
         for (int i=0;i<palette.Length;i++) palette[i]=Matrix4x4.identity;
         material.SetMatrixArray("_YarnBones",palette);
         material.SetTexture("_YarnOffset",Texture2D.blackTexture);
@@ -941,7 +960,7 @@ internal sealed class TornYarn : IDisposable
         mesh.SetVertexBufferData(vertices, 0, 0, vertexCount);
         mesh.SetTriangles(indices,0,false);
         // Shader skinning moves the mesh outside the bind-pose bounds.
-        mesh.bounds=surface.body.renderer.localBounds;
+        mesh.bounds = yarnBounds;
     }
 
     public void Dispose()
