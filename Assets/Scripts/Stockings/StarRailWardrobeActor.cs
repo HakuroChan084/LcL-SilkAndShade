@@ -30,8 +30,7 @@ public sealed class StarRailWardrobeActor : MonoBehaviour
         var surface = new StockingSurface(transform, fabricRenderers[0], stockingData, stockingSlot, face);
         var rig = new CharacterDrag(transform, GetComponentsInChildren<Transform>(true), authoredRig ? surface.body : null);
         Stockings = new StockingInteraction(camera, surface, rig, audio);
-        int classic = Array.FindIndex(Styles, style => style.pattern==KnitPattern.Plain && style.title=="经典黑丝");
-        SelectStyle(Mathf.Max(0, classic));
+        SelectStyle(HosieryDefaults.Resolve(Styles, null));
     }
 
 

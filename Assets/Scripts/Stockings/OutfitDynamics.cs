@@ -140,6 +140,11 @@ internal sealed class OutfitDynamics
             j.phase = (float)j.profile.group * 1.81f + j.side * .44f + joints.Count * .09f;
             joints.Add(j);
         }
+        capsules = BuildCapsules(rig);
+    }
+
+    Capsule[] BuildCapsules(Dictionary<string,Transform> rig)
+    {
         var barriers = new List<Capsule>();
         void Guard(string a, string b, float radius, float up = 0)
         {
@@ -158,7 +163,7 @@ internal sealed class OutfitDynamics
             Guard(prefix+"UpperArm", prefix+"Forearm", .044f);
             Guard(prefix+"Forearm", prefix+"Hand", .035f);
         }
-        capsules = barriers.ToArray();
+        return barriers.ToArray();
     }
 
     Joint Resolve(StockingSurface.Hit hit)
@@ -386,7 +391,7 @@ internal sealed class OutfitDynamics
                 direction = safe - start;
             }
             direction = Vector3.RotateTowards(baseArm, direction.normalized * length, p.cone, 0);
-            owner.Save(t);
+            owner?.Save(t);
             if (p.slide > 0) t.position = start;
             t.rotation = Quaternion.FromToRotation(baseArm, direction) * t.rotation;
         }

@@ -367,8 +367,8 @@ Shader "LcL/ToonFace"
                 {
                     // Evaluate signed distance directly so frontal light never
                     // collapses both ends of the transition to zero.
-                    float distanceToLight = SAMPLE_TEXTURE2D(_FaceMapTex, sampler_FaceMapTex, input.faceShadowUV.xy).a
-                        - (input.faceShadowUV.z + _FaceMapRotateOffset);
+                    float4 sdf = SAMPLE_TEXTURE2D(_FaceMapTex, sampler_FaceMapTex, input.faceShadowUV.xy);
+                    float distanceToLight = sdf.a - (input.faceShadowUV.z + _FaceMapRotateOffset);
                     float edge = max(_FaceMapSoftness, min(.055, .65*fwidth(distanceToLight)));
                     float faceShadow = smoothstep(-edge, edge, distanceToLight);
                     // The shared face atlas reserves black texels for the eyes and

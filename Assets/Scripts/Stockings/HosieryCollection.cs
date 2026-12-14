@@ -37,7 +37,16 @@ public sealed class HosieryStyle
     public Texture2D weave;
     public Texture2D preview;
     public bool HasHem => pattern == KnitPattern.ThighHigh;
-    public float Top => HasHem ? .666f : 1f;
+    // Reference welt height for a 1.7 m rig, in bind-space metres.
+    public const float ThighHem = .666f;
+    // A short character needs the welt lower in absolute terms. Wardrobes that
+    // wrap a scaled rig overwrite this on their own copy of the presets, so the
+    // shared asset stays untouched and legacy presets fall back to the constant.
+    [NonSerialized] public float hemTop;
+    public float Top => HasHem ? (hemTop > 0 ? hemTop : ThighHem) : 1f;
+    // Presets are plain serializable data, so a wardrobe can own a scaled copy
+    // without touching the shared collection asset.
+    public HosieryStyle Clone() => (HosieryStyle)MemberwiseClone();
     internal float HemHeight(float side, Vector2 offsets) =>
         HasHem ? Top + (side > 0 ? offsets.y : offsets.x) : Top;
 
@@ -150,6 +159,24 @@ public sealed class HosieryCollection : ScriptableObject
     public HosieryStyle[] styles;
 }
 
+public static class HosieryDefaults
+{
+    // The authored StarRail rigs open on the plain black pair. Every character
+    // that wraps this wardrobe resolves its opening preset through here, so a
+    // new model never invents a rule of its own.
+    public static int Resolve(HosieryStyle[] styles, string title)
+    {
+        if (!string.IsNullOrEmpty(title))
+        {
+            int named = System.Array.FindIndex(styles, style => style.title == title);
+            if (named >= 0) return named;
+            Debug.LogWarning("Hosiery preset \"" + title + "\" is not in the wardrobe, using the shared default");
+        }
+        int plain = System.Array.FindIndex(styles, style => style.pattern == KnitPattern.Plain && style.title == "经典黑丝");
+        return Mathf.Max(0, plain);
+    }
+}
+
 public sealed class Wardrobe
 {
     readonly StockingDamage damage;
@@ -157,7 +184,9 @@ public sealed class Wardrobe
     readonly List<TearProfile>[] tears;
     readonly float[] gloss;
     readonly Vector2[] hems;
-    internal const float AnkleHem = .15f, HighHem = .74f;
+    internal const float AnkleHemReference = .15f, HighHemReference = .74f;
+    // Scaled per character so the same drag range works on a short rig.
+    internal readonly float AnkleHem = AnkleHemReference, HighHem = HighHemReference;
     internal Vector2 HemOffsets => hems[Index];
     internal float HemHeight(float side) => Current.HemHeight(side, HemOffsets);
     public readonly HosieryStyle[] styles;
@@ -165,11 +194,25 @@ public sealed class Wardrobe
     public float Gloss => gloss[Index];
     public HosieryStyle Current => styles[Index];
 
-    public Wardrobe(StockingDamage damage, StockingPatch patch)
+    public Wardrobe(StockingDamage damage, StockingPatch patch, float hemScale = 1f)
     {
         this.damage = damage;
         this.patch = patch;
         styles = Resources.Load<HosieryCollection>("Stockings/Wardrobe").styles;
+        if (hemScale != 1f)
+        {
+            // The welt is authored against a 1.7 m rig. A shorter character owns
+            // private copies so the shared preset asset keeps its reference values.
+            var scaled = new HosieryStyle[styles.Length];
+            for (int i = 0; i < styles.Length; i++)
+            {
+                scaled[i] = styles[i].Clone();
+                if (scaled[i].HasHem) scaled[i].hemTop = HosieryStyle.ThighHem * hemScale;
+            }
+            styles = scaled;
+            AnkleHem = AnkleHemReference * hemScale;
+            HighHem = HighHemReference * hemScale;
+        }
         tears = new List<TearProfile>[styles.Length];
         gloss = new float[styles.Length];
         hems = new Vector2[styles.Length];

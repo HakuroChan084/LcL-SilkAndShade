@@ -1,14 +1,32 @@
 using UnityEngine;
 using UnityEngine.UI;
 
+// The style filter row has two widths: a compact pair while the "original
+// outfit" button is on stage, and a wide pair when it is hidden. Keeping the
+// numbers here makes it impossible for one sheet to grow over the other.
+public static class HosieryFilterBar
+{
+    public const float OriginalX = 268, OriginalWidth = 136, PanelWidth = 422;
+
+    // x of the all / thigh-high tabs, tab width, tab height.
+    public static Vector4 Tabs(bool compact) => compact
+        ? new Vector4(18, 143, 118, 34)
+        : new Vector4(18, 215, 189, 34);
+
+    public static bool Fits(Vector4 tabs, bool originalVisible) => !originalVisible ||
+        Mathf.Max(tabs.x + tabs.z, tabs.y + tabs.z) <= OriginalX &&
+        OriginalX + OriginalWidth <= PanelWidth;
+}
+
 internal sealed partial class WardrobePanel
 {
     RectTransform[] sheets;
     RectTransform openSheet, identity, brand, gesturing, backdrop, dockGlass, navGlass;
     Text roman, character, glossValue;
     Image sigil, nameAccent, wordmark;
-    readonly Text[] navText = new Text[4];
-    readonly Image[] tabIcons = new Image[4], chevrons = new Image[4], medallions = new Image[4];
+    const int TabCount = 4;
+    readonly Text[] navText = new Text[TabCount];
+    readonly Image[] tabIcons = new Image[TabCount], chevrons = new Image[TabCount], medallions = new Image[TabCount];
     bool portraitMode;
     float margin, safeTop;
     const float DockHeight = 61, BottomSpace = 102;
@@ -78,14 +96,13 @@ internal sealed partial class WardrobePanel
             case "YaeMiko": latin="Y A E   M I K O";break;
             case "HuangQuan": latin="A C H E R O N";break;
             case "JinLiu": latin="J I N G L I U";break;
-            default: latin="K E Q I N G";break;
+            default: latin=exhibit ? id.ToUpperInvariant() : "K E Q I N G";break;
         }
-        character.text=CharacterRosterPanel.Name(id);
+        character.text=exhibit ? exhibit.Label : CharacterRosterPanel.Name(id);
         roman.text=latin;
         sigil.color=nameAccent.color=roman.color=wordmark.color=tint;
         if(identity.gameObject.activeInHierarchy) identity.GetComponent<WardrobeReveal>().Show(true,false);
-        if(poseIcon) poseIcon.sprite=glyphs[(int)(alternate ? (alternate.Idle?Glyph.Pause:Glyph.Play)
-                                                                     : interaction.body.ShowingTPose?Glyph.Play:Glyph.Pose)];
+        if(poseIcon) poseIcon.sprite=glyphs[(int)(Paused ? Glyph.Play : alternate || exhibit ? Glyph.Pause : Glyph.Pose)];
     }
 
     void BuildNavigation()
@@ -93,6 +110,7 @@ internal sealed partial class WardrobePanel
         navGlass=GlassCard(Box(navigation,"Collapsed rail",0,0,0,0));
         string[] keys={"丝袜","内裤","光照","环境"};
         string[] captions={"丝  袜","内  装","光  照","环  境"};
+        Glyph[] icons={Glyph.Stocking,Glyph.Hanger,Glyph.Sun,Glyph.Wind};
         for(int i=0;i<tabs.Length;i++)
         {
             var sheet=sheets[i];
@@ -107,7 +125,7 @@ internal sealed partial class WardrobePanel
             var medallion=medallions[i]=Dot(Box(tab.transform,"Medallion",3,3,40,40),new Color32(76,31,164,153));
             medallion.raycastTarget=false;
             Ring(medallion.transform,"Edge",0,0,40,40,new Color32(216,172,255,103));
-            tabIcons[i]=Icon(tab.transform,(Glyph)i,0,0,26,Paper);
+            tabIcons[i]=Icon(tab.transform,icons[i],0,0,26,Paper);
             navText[i]=Label(Box(tab.transform,"Caption",53,0,80,54),captions[i],20,TextAnchor.MiddleLeft);
             chevrons[i]=Icon(tab.transform,Glyph.Chevron,121,16,14,new Color32(245,235,255,145));
         }
@@ -116,7 +134,8 @@ internal sealed partial class WardrobePanel
     void LayoutNavigation(float width,float height)
     {
         bool rail=openSheet && !portraitMode;
-        int count=alternate?3:4;
+        int count=0;
+        foreach (var tab in tabs) if (tab.gameObject.activeSelf) count++;
         float h=count*55+7;
         float groupHeight=h+136;
         float top=Mathf.Max(safeTop, (height-groupHeight)*.47f);
@@ -245,11 +264,12 @@ internal sealed partial class WardrobePanel
         slider.GetComponent<RectTransform>().anchoredPosition=new Vector2(86,-footer);
         Select(allStyles,!thighHighOnly);
         Select(thighStyles,thighHighOnly);
-        float slot=alternate?118:189;
-        Frame(allStyles.image.rectTransform,18,80,slot,34);
-        Frame(thighStyles.image.rectTransform,alternate?143:215,80,slot,34);
-        allStyles.GetComponentInChildren<Text>(true).rectTransform.sizeDelta=new Vector2(slot,34);
-        thighStyles.GetComponentInChildren<Text>(true).rectTransform.sizeDelta=new Vector2(slot,34);
+        bool originalVisible = originalStyle.gameObject.activeSelf;
+        Vector4 tabs = HosieryFilterBar.Tabs(alternate || originalVisible);
+        Frame(allStyles.image.rectTransform,tabs.x,80,tabs.z,tabs.w);
+        Frame(thighStyles.image.rectTransform,tabs.y,80,tabs.z,tabs.w);
+        allStyles.GetComponentInChildren<Text>(true).rectTransform.sizeDelta=new Vector2(tabs.z,tabs.w);
+        thighStyles.GetComponentInChildren<Text>(true).rectTransform.sizeDelta=new Vector2(tabs.z,tabs.w);
         UpdateStyleScrollHint();
     }
 
@@ -277,7 +297,7 @@ internal sealed partial class WardrobePanel
 
     void PlaceTools(float width,float height)
     {
-        float length=hidden?ToolSize:3*ToolStep+ToolSize+18;
+        float length=hidden?ToolSize:(HasPose?3:2)*ToolStep+ToolSize+18;
         bool aboveDrawer=portraitMode && !hidden && openSheet &&
             height-openSheet.rect.height-124-length < safeTop;
         bool vertical=portraitMode&&!hidden&&!aboveDrawer;
@@ -294,8 +314,9 @@ internal sealed partial class WardrobePanel
         for(int i=0;i<4;i++)
         {
             var b=i==0?poseButton:i==1?resetView:i==2?takePhoto:visibility;
+            int slot=HasPose?i:i-1;
             b.image.rectTransform.anchoredPosition=hidden?Vector2.zero:
-                new Vector2(vertical?9:9+i*ToolStep,vertical?-9-i*ToolStep:-9);
+                new Vector2(vertical?9:9+slot*ToolStep,vertical?-9-slot*ToolStep:-9);
         }
         visibility.image.color=hidden?Ink:Color.clear;
     }

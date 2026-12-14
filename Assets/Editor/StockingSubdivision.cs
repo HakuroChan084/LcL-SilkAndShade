@@ -175,7 +175,8 @@ internal static class StockingSubdivision
         return result;
     }
 
-    public static Mesh Create(Mesh source, Vector4[] leg, int submesh = -1)
+    public static Mesh Create(Mesh source, Vector4[] leg, int submesh = -1,
+        float thighStart = float.PositiveInfinity)
     {
         var p = source.vertices;
         var n = source.normals;
@@ -189,7 +190,14 @@ internal static class StockingSubdivision
         {
             var key = WeldKey(p[i]);
             smooth.TryGetValue(key, out Vector3 sum);
-            smooth[key] = sum + n[i];
+            // A hard cap can share the thigh rim with the side wall. Averaging
+            // their opposing normals bends the whole next span inward. Use the
+            // wall plane for both copies so the refined seam stays watertight.
+            // Lighting normals, UVs and bone weights remain independent.
+            if (p[i].y >= thighStart && leg[i].w != 0 && Vector3.Dot(sum, n[i]) < 0)
+                smooth[key] = Mathf.Abs(n[i].y) < Mathf.Abs(sum.normalized.y) ? n[i] : sum;
+            else
+                smooth[key] = sum + n[i];
         }
 
         var vertices = new List<Vertex>(p.Length);

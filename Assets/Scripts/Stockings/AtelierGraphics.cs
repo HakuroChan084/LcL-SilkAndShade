@@ -64,7 +64,7 @@ internal sealed class AtelierShape : Image
     }
 
     protected override void OnPopulateMesh(VertexHelper vh) =>
-        Quad(vh, rectTransform.rect, color, new Rect(0,0,1,1), radius, outline, style, (selected?2:0)+interaction);
+        Quad(vh, rectTransform.rect, color, new Rect(0,0,1,1), radius, outline, sprite ? 2 : style, (selected?2:0)+interaction);
 
     internal static void Quad(VertexHelper vh, Rect rect, Color32 tint, Rect uv, float radius, float line, float mode, float state)
     {

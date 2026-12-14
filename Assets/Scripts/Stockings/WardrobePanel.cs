@@ -23,12 +23,14 @@ internal sealed partial class WardrobePanel : IDisposable
     readonly RectTransform navigation, windRow;
     readonly CharacterRosterPanel roster;
     StarRailWardrobeActor alternate;
-    bool IsAlternate => alternate != null;
+    ShowcaseActor exhibit;
+    bool HasPose => !exhibit || exhibit.CanPause;
+    bool Paused => exhibit ? !exhibit.Playing : alternate ? !alternate.Idle : interaction.body.ShowingTPose;
     readonly Button undo, repair, unpin, poseButton, resetView, takePhoto, visibility;
     readonly RectTransform tooltip;
     readonly Image visibilityIcon, poseIcon;
     RectTransform hintAnchor;
-    readonly Button[] tabs = new Button[4];
+    readonly Button[] tabs = new Button[TabCount];
     readonly Button[] pins = new Button[4];
     readonly Image[] frames;
     readonly Text hint, title, notice, tooltipText;
@@ -307,6 +309,7 @@ internal sealed partial class WardrobePanel : IDisposable
 
     void TogglePanel(RectTransform selected)
     {
+        if (exhibit && (selected == panel || selected == briefs)) return;
         openSheet = openSheet == selected ? null : selected;
         Layout();
         for(int i=0; i<sheets.Length; i++)
@@ -507,12 +510,14 @@ internal sealed partial class WardrobePanel : IDisposable
         int hemCount = 0;
         foreach (var style in wardrobe.styles)
             if (style.HasHem) hemCount++;
-        allStyles = ButtonAt(panel, "全部", 18, 78, 118, 38, () => FilterStyles(false));
-        thighStyles = ButtonAt(panel, "过膝", 143, 78, 118, 38, () => FilterStyles(true));
-        originalStyle = ButtonAt(panel, "原始服装", 268, 80, 136, 34, () =>
+        var tabs = HosieryFilterBar.Tabs(true);
+        allStyles = ButtonAt(panel, "全部", tabs.x, 78, tabs.z, 38, () => FilterStyles(false));
+        thighStyles = ButtonAt(panel, "过膝", tabs.y, 78, tabs.z, 38, () => FilterStyles(true));
+        originalStyle = ButtonAt(panel, "原始服装", HosieryFilterBar.OriginalX, 80,
+            HosieryFilterBar.OriginalWidth, tabs.w, () =>
         {
-            if (!alternate) return;
-            alternate.SelectStyle(-1);
+            if (alternate) alternate.SelectStyle(-1);
+            else return;
             Refresh();
         });
         originalStyle.gameObject.SetActive(false);
@@ -549,7 +554,8 @@ internal sealed partial class WardrobePanel : IDisposable
 
             AddButton(frames[i], () =>
             {
-                if (alternate) alternate.SelectStyle(index); else interaction.SelectStyle(index);
+                if (alternate) alternate.SelectStyle(index);
+                else interaction.SelectStyle(index);
                 Refresh();
             });
             var preview = Box(rect, "Preview", 4, 4, 116, 66).gameObject.AddComponent<AtelierPreview>();
@@ -570,7 +576,11 @@ internal sealed partial class WardrobePanel : IDisposable
         glossValue = Label(Box(slider.transform,"Amount",250,0,68,44),"",17);
         glossValue.color=Accent;
         slider.onValueChanged.AddListener(v => glossValue.text=Mathf.RoundToInt(v*100)+"%");
-        slider.onValueChanged.AddListener(v => { if (alternate) alternate.SetGloss(v); else wardrobe.SetGloss(v); });
+        slider.onValueChanged.AddListener(v =>
+        {
+            if (alternate) alternate.SetGloss(v);
+            else wardrobe.SetGloss(v);
+        });
 
         bottom = Box(root, "Actions", 18, 0, 0, 0);
         undo = Orb(bottom, "撤销", Glyph.Undo, 0, 0, ToolSize, camera.GetComponent<CameraController>().UndoTear);
@@ -608,7 +618,7 @@ internal sealed partial class WardrobePanel : IDisposable
         tooltipText.rectTransform.anchorMax = Vector2.one;
         tooltipText.color = Paper;
         tooltip.gameObject.SetActive(false);
-        ToolHint(poseButton, () => alternate ? (alternate.Idle ? "暂停待机" : "播放待机") : (interaction.body.ShowingTPose ? "恢复动作" : "关闭动作  T Pose"));
+        ToolHint(poseButton, () => alternate || exhibit ? (Paused ? "播放待机" : "暂停待机") : (Paused ? "恢复动作" : "关闭动作  T Pose"));
         ToolHint(resetView, () => "归位");
         ToolHint(takePhoto, () => "截图  P");
         ToolHint(visibility, () => hidden ? "显示界面  H" : "隐藏界面  H");
@@ -647,13 +657,28 @@ internal sealed partial class WardrobePanel : IDisposable
 
     internal void SetCharacterLoading(bool value) => roster.SetLoading(value);
 
-    internal void SetCharacter(string id, StarRailWardrobeActor actor)
+    internal void SetCharacter(string id, StarRailWardrobeActor actor, ShowcaseActor display)
     {
         alternate = actor;
+        exhibit = display;
+        if (exhibit)
+        {
+            if (openSheet == briefs || openSheet == panel) openSheet = null;
+            panel.gameObject.SetActive(false);
+            briefs.gameObject.SetActive(false);
+            for (int i = 0; i < 2; i++)
+            {
+                State(tabs[i].image, false, Color.clear);
+                tabIcons[i].color = Paper;
+            }
+        }
+        bottom.gameObject.SetActive(!exhibit);
         if (actor && openSheet==briefs) TogglePanel(briefs);
-        tabs[1].gameObject.SetActive(!actor);
+        tabs[0].gameObject.SetActive(!exhibit);
+        tabs[1].gameObject.SetActive(!actor && !exhibit);
+        poseButton.gameObject.SetActive(!hidden && HasPose);
         SetIdentity(id);
-        bool wind = !actor || actor.Stockings?.body.HasOutfit == true;
+        bool wind = !exhibit && (!actor || actor.Stockings?.body.HasOutfit == true);
         windRow.gameObject.SetActive(wind);
         ambience.sizeDelta = new Vector2(WindowWidth, wind ? 282 : 217);
         originalStyle.gameObject.SetActive(actor);
@@ -736,7 +761,7 @@ internal sealed partial class WardrobePanel : IDisposable
 #endif
         root.gameObject.SetActive(!hidden);
         tools.SetParent(hidden ? controls.transform : root, false);
-        poseButton.gameObject.SetActive(!hidden);
+        poseButton.gameObject.SetActive(!hidden && HasPose);
         resetView.gameObject.SetActive(!hidden);
         takePhoto.gameObject.SetActive(!hidden);
         visibilityIcon.sprite = glyphs[(int)(hidden ? Glyph.Eye : Glyph.EyeOff)];
@@ -797,14 +822,21 @@ internal sealed partial class WardrobePanel : IDisposable
 #if UNITY_EDITOR
         TickEditorCreator();
 #endif
-        bool posing = alternate ? !alternate.Idle : interaction.body.ShowingTPose;
+        bool posing = Paused;
         if (displayedTPose != posing)
         {
             displayedTPose = posing;
-            poseIcon.sprite = glyphs[(int)(posing ? Glyph.Play : alternate ? Glyph.Pause : Glyph.Pose)];
+            poseIcon.sprite = glyphs[(int)(posing ? Glyph.Play : alternate || exhibit ? Glyph.Pause : Glyph.Pose)];
             SetIconState(poseButton, poseIcon, posing);
         }
-        bool damaged = alternate ? (alternate.Stockings != null ? alternate.WearingStockings && alternate.Stockings.Count>0 : alternate.StyleIndex>=0) : interaction.Count>0;
+        if (exhibit)
+        {
+            gesturing.gameObject.SetActive(!portraitMode);
+            foreach (var pin in pins) pin.gameObject.SetActive(false);
+            return;
+        }
+        bool damaged = alternate ? (alternate.Stockings != null ? alternate.WearingStockings && alternate.Stockings.Count>0 : alternate.StyleIndex>=0)
+            : interaction.Count>0;
         undo.gameObject.SetActive(damaged);
         repair.gameObject.SetActive(damaged);
         var skirt = interaction.body.skirt;

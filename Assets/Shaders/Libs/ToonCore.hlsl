@@ -19,6 +19,7 @@ float _ES_AvatarRimWidthScale;
 TEXTURE2D(_FaceMapTex);
 SAMPLER(sampler_FaceMapTex);
 
+
 // Keep pale diffuse surfaces below the bloom threshold while preserving
 // the painted shadow ramp and the separate specular and emission layers.
 half3 ShapeDaylightDiffuse(half3 diffuse, half3 albedo, half wrappedNdotL, half daylight)

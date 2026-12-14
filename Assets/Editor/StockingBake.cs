@@ -240,9 +240,11 @@ public static class StockingBake
     }
 
     [MenuItem("Tools/Stockings/Build local WebGL")]
-    public static void BuildWeb()
+    public static void BuildWeb() => BuildWebAt("Build/StockingsWeb");
+
+    internal static void BuildWebAt(string output)
     {
-        var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions { scenes = new[] { "Assets/Scenes/Main.unity" }, target = BuildTarget.WebGL, locationPathName = "Build/StockingsWeb", options = BuildOptions.None });
+        var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions { scenes = new[] { "Assets/Scenes/Main.unity" }, target = BuildTarget.WebGL, locationPathName = output, options = BuildOptions.None });
         if (report.summary.result != BuildResult.Succeeded)
             throw new Exception("WebGL build failed: " + report.summary.result);
         Debug.Log("Stockings WebGL build succeeded");

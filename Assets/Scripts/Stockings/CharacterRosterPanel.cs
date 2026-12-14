@@ -18,10 +18,15 @@ internal sealed class CharacterRosterPanel : IDisposable
     {
         var data=Resources.Load<TextAsset>("StarRail/Catalog");
         var catalog=data?JsonUtility.FromJson<Catalog>(data.text):null;
-        if (catalog?.ids==null || catalog.ids.Length==0) return;
-        ids=new string[catalog.ids.Length+1];
-        ids[0]="Keqing";
-        Array.Copy(catalog.ids,0,ids,1,catalog.ids.Length);
+        var entries = new System.Collections.Generic.List<string> { "Keqing" };
+        if (catalog?.ids != null) entries.AddRange(catalog.ids);
+        foreach (var id in controller.Exhibits.Keys)
+        {
+            if (entries.Contains(id)) throw new InvalidOperationException("Duplicate character ID: " + id);
+            entries.Add(id);
+        }
+        if (entries.Count == 1) return;
+        ids = entries.ToArray();
         root=WardrobePanel.Box(parent,"CharacterRoster",0,0,0,72);
         WardrobePanel.GlassCard(root);
         buttons=new Button[ids.Length];
@@ -34,20 +39,22 @@ internal sealed class CharacterRosterPanel : IDisposable
             tile.pivot=Vector2.one*.5f;
             var hit=WardrobePanel.Dot(tile,Color.clear);
             buttons[i]=WardrobePanel.AddButton(hit,()=>controller.SelectCharacter(ids[index]));
-            owner.ToolHint(buttons[i],()=>Name(ids[index]));
+            controller.Exhibits.TryGetValue(ids[i], out var exhibit);
+            string label = exhibit ? exhibit.Label : Name(ids[i]);
+            owner.ToolHint(buttons[i],()=>label);
             var rim=WardrobePanel.Ring(tile,"Halo",-2,-2,Size+4,Size+4,Color.white);
-            var texture=Resources.Load<Texture2D>("StarRail/Portraits/"+ids[i]);
+            var texture=exhibit ? exhibit.portrait : Resources.Load<Texture2D>("StarRail/Portraits/"+ids[i]);
             var face=WardrobePanel.Box(tile,"Portrait",1,1,Size-2,Size-2);
             Image portrait=null;
             if (texture)
             {
                 portraits[i]=Sprite.Create(texture,new Rect(0,0,texture.width,texture.height),Vector2.one*.5f);
-                portrait=WardrobePanel.Fill(face,Color.white,false);
+                portrait=exhibit ? WardrobePanel.Dot(face,Color.white) : WardrobePanel.Fill(face,Color.white,false);
                 portrait.sprite=portraits[i];
                 portrait.raycastTarget=false;
                 portrait.preserveAspect=true;
             }
-            else WardrobePanel.Label(face,Name(ids[i]),12);
+            else WardrobePanel.Label(face,label,12);
             var glow=WardrobePanel.Dot(WardrobePanel.Box(tile,"Star inset",36,36,19,19),new Color32(41,31,61,255));
             glow.raycastTarget=false;
             WardrobePanel.Star(glow.transform,1.5f,1.5f,16,Theme(ids[i]));

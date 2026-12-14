@@ -190,12 +190,12 @@ internal sealed class StockingHemDrag
     {
         float overKnee = Mathf.Clamp01(1f - Mathf.Abs(height - knee) / .083f);
         float overCalf = Mathf.Clamp01(1f - Mathf.Abs(height - (knee - .14f)) / .095f);
-        float rolled = Mathf.InverseLerp(wardrobe.Current.Top, Wardrobe.AnkleHem, height);
+        float rolled = Mathf.InverseLerp(wardrobe.Current.Top, wardrobe.AnkleHem, height);
         return .037f + .022f * Mathf.SmoothStep(0, 1, overKnee)
             + (direction > 0 ? .014f : .007f) * Mathf.SmoothStep(0, 1, overCalf) + .007f * rolled;
     }
 
-    float BoundedTarget => Mathf.Clamp(rawTop, Wardrobe.AnkleHem - .065f, Wardrobe.HighHem + .05f);
+    float BoundedTarget => Mathf.Clamp(rawTop, wardrobe.AnkleHem - .065f, wardrobe.HighHem + .05f);
 
     void AdvanceBand(float target, float h)
     {
@@ -232,7 +232,7 @@ internal sealed class StockingHemDrag
         }
         // At the yarn's extension limit a fast hand has to carry the band.
         next = Mathf.Clamp(next, target - .078f, target + .078f);
-        band = Mathf.Clamp(next, Wardrobe.AnkleHem, Wardrobe.HighHem);
+        band = Mathf.Clamp(next, wardrobe.AnkleHem, wardrobe.HighHem);
         if (band != next) velocity = slipDirection = 0;
     }
 
@@ -253,7 +253,7 @@ internal sealed class StockingHemDrag
     void SetGripShape(float target)
     {
         float stretch = target - band;
-        LocalOffset = Mathf.Clamp(stretch, Wardrobe.AnkleHem - .013f - band, Wardrobe.HighHem + .01f - band);
+        LocalOffset = Mathf.Clamp(stretch, wardrobe.AnkleHem - .013f - band, wardrobe.HighHem + .01f - band);
         Tension = Mathf.Clamp01(Mathf.Abs(stretch) / Breakaway(band, Mathf.Sign(stretch)));
     }
 
@@ -294,7 +294,7 @@ internal sealed class StockingHemDrag
         settling = false;
         if (Held && !cancel)
         {
-            if (sliding && rawTop < Wardrobe.AnkleHem - .075f)
+            if (sliding && rawTop < wardrobe.AnkleHem - .075f)
                 wardrobe.RemoveStocking(Bind.w);
             else
             {
@@ -306,7 +306,7 @@ internal sealed class StockingHemDrag
                 releasedTension = Tension;
                 float coast = Mathf.Min(Mathf.Abs(velocity) * .018f, Mathf.Min(Mathf.Abs(LocalOffset) * .4f, .012f));
                 releaseTravel = velocity * LocalOffset > 0 ? Mathf.Sign(velocity) * coast : 0;
-                releaseTravel = Mathf.Clamp(releaseTravel, Wardrobe.AnkleHem - band, Wardrobe.HighHem - band);
+                releaseTravel = Mathf.Clamp(releaseTravel, wardrobe.AnkleHem - band, wardrobe.HighHem - band);
                 releaseTime = 0;
                 settling = Mathf.Abs(LocalOffset) > .0001f || Tension > .001f;
             }

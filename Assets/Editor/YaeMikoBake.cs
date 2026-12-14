@@ -85,7 +85,7 @@ public static class YaeMikoBake
         if(!leg)return 0;
         return name.Contains(" L ")?-1:name.Contains(" R ")?1:0;
     }
-    static void SmoothedOutline(Mesh mesh)
+    internal static void SmoothedOutline(Mesh mesh)
     {
         var pos=mesh.vertices;var normal=mesh.normals;
         Require(normal.Length==pos.Length,"Source normals missing "+mesh.name);

@@ -2,6 +2,14 @@
 
 本工程可以在空场景里预览破口、生成织纹。要让角色也能响应拖动，需要先匹配骨架、网格坐标和场景节点。本页列出代码中实际读取的位置，便于替换为你有权使用的模型。
 
+## 只展示模型和待机动画
+
+在主场景的 `ActorStage` 下新建一个独立的空物体，与 `keQing2` 同级。将它放在角色脚底位置，使用唯一的节点名作为 ID，避开已有角色 ID 和路径分隔符。挂上 [ShowcaseActor](../Assets/Scripts/Tools/ShowcaseActor.cs)，把有权使用的模型放在子节点下，保持根节点初始禁用。
+
+将 `height` 设为模型在世界空间中的身高，镜头按这个值取景。可选填显示名、头像和子节点上带动画控制器的 `idleAnimator`。没有动画控制器时不显示暂停按钮。显示名所需字符应包含在界面字体中。
+
+运行时，角色列表会自动添加该节点。此模式只提供观察、光照、环境、截图和可用的待机控制。不要挂载 `StarRailWardrobeActor`，也无需烘焙织物数据。使用 `-executeMethod AtelierViewerSmoke.RunShowcase` 可在编辑器中用临时几何体检查菜单隔离和角色切换，测试不会保存场景。
+
 ## 先分别检查形状和材质
 
 从 **Tools → Silk and Shade → Fabric Preview** 打开独立预览。这个窗口用 [TearProfile](../Assets/Scripts/Stockings/TearProfile.cs) 生成破口的上、下端点及每一行的左右边界，与运行时共用轮廓算法。它显示的是已经撕开后的形状，力度调到 0 仍有最小开口。演示中是否触发撕裂由交互逻辑另外判断。

@@ -94,7 +94,8 @@ internal sealed class WallpaperSession : MonoBehaviour
         catch (Exception ex) { Debug.LogWarning("Wallpaper config ignored: " + ex.Message); }
         if (state != null)
         {
-            if (state.character == "HuangQuan" || state.character == "JinLiu" || state.character == "YaeMiko")
+            if (state.character == "HuangQuan" || state.character == "JinLiu" || state.character == "YaeMiko"
+                || (state.character != null && viewer.Exhibits.ContainsKey(state.character)))
             {
                 viewer.SelectCharacter(state.character);
                 float deadline = Time.realtimeSinceStartup + 25;

@@ -25,7 +25,7 @@ public sealed class StockingInteraction : IDisposable
     internal void CaptureScreenshot() => panel.Capture();
     internal void ToggleInterface() => panel.ToggleVisibility();
     internal void SetCharacterLoading(bool value) => panel.SetCharacterLoading(value);
-    internal void SetCharacter(string id, StarRailWardrobeActor alternate) => panel.SetCharacter(id, alternate);
+    internal void SetCharacter(string id, StarRailWardrobeActor alternate, ShowcaseActor exhibit) => panel.SetCharacter(id, alternate, exhibit);
     internal void TickPanel() => panel?.Tick();
     internal void SetWallpaperPresentation(bool interactive) => panel.SetWallpaperPresentation(interactive);
     internal void CaptureWallpaperControls(WallpaperSnapshot state) => panel.CaptureWallpaperControls(state);
@@ -46,7 +46,7 @@ public sealed class StockingInteraction : IDisposable
         panel = new WardrobePanel(camera, this, actor.Find("Lining").GetComponent<SkinnedMeshRenderer>());
     }
 
-    internal StockingInteraction(Camera camera, StockingSurface surface, CharacterDrag character, FabricAudio sharedAudio)
+    internal StockingInteraction(Camera camera, StockingSurface surface, CharacterDrag character, FabricAudio sharedAudio, float hemScale = 1f)
     {
         this.camera = camera;
         this.surface = surface;
@@ -55,7 +55,7 @@ public sealed class StockingInteraction : IDisposable
         glove = new PinchGlove();
         yarn = new TornYarn(surface, damage);
         audio = sharedAudio ?? new FabricAudio(camera);
-        wardrobe = new Wardrobe(damage, patch);
+        wardrobe = new Wardrobe(damage, patch, hemScale);
         hem = new StockingHemDrag(camera, patch, wardrobe, yarn);
         body = character;
     }
