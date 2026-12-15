@@ -1,6 +1,8 @@
 using System;
 using System.IO;
+using System.Linq;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -15,7 +17,13 @@ public static class WallpaperBuild
         // Called on an isolated build copy; never mutate source WebGL settings.
         PlayerSettings.companyName = "LcL";
         PlayerSettings.productName = "SilkAndShadeWallpaper";
-        PlayerSettings.bundleVersion = "0.1.2";
+        PlayerSettings.bundleVersion = "0.2.1";
+        const string iconPath = "Assets/Editor/SilkAndShade.png";
+        var icon = AssetDatabase.LoadAssetAtPath<Texture2D>(iconPath);
+        if (!icon) throw new BuildFailedException("Missing wallpaper icon: " + iconPath);
+        var sizes = PlayerSettings.GetIconSizesForTargetGroup(BuildTargetGroup.Standalone);
+        if (sizes.Length == 0) throw new BuildFailedException("Windows player icon slots unavailable");
+        PlayerSettings.SetIconsForTargetGroup(BuildTargetGroup.Standalone, sizes.Select(_ => icon).ToArray());
         PlayerSettings.SetScriptingBackend(BuildTargetGroup.Standalone,ScriptingImplementation.Mono2x);
         PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneWindows64,new[]{GraphicsDeviceType.Direct3D11});
         PlayerSettings.fullScreenMode = FullScreenMode.Windowed;
@@ -29,7 +37,7 @@ public static class WallpaperBuild
             scenes = new[]{"Assets/Scenes/Main.unity"},
             target = BuildTarget.StandaloneWindows64,
             locationPathName = Path.Combine(output,"SilkWallpaperPlayer.exe"),
-            options = BuildOptions.None
+            options = BuildOptions.CleanBuildCache
         });
         if (report.summary.result != BuildResult.Succeeded)
             throw new Exception("Wallpaper build failed: " + report.summary.result);

@@ -1,6 +1,5 @@
 using System;
 using System.Collections;
-using System.Globalization;
 using System.IO;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -25,22 +24,22 @@ internal sealed class WallpaperSession : MonoBehaviour
 {
     CameraController viewer;
     internal WallpaperPointerInput Pointer { get; private set; }
-    string runtimeDirectory, snapshotPath, lastMode, lastSaved;
-    float nextPoll, nextSave, nextReport, nextTune;
-    int targetFps=20, renderFrames, reportReflectionFrames, scaleChanges;
-    float reportStart, appliedScale=-1, profileScale=.8f;
-    string profile;
-    readonly FrameTiming[] timings=new FrameTiming[1];
-    double cpuMs,gpuMs;
+    string runtimeDirectory, snapshotPath, lastSaved;
+    float nextPoll, nextSave;
+    string modePath, performancePath;
+    DateTime modeWriteTime;
+    int targetFps = 60, frameCount, gpuSamples;
+    double reportStart, previousFrame, gpuMs;
+    readonly FrameTiming[] timings = new FrameTiming[1];
+    readonly float[] frameTimes = new float[256];
     ulong lastTimingStamp;
-    int gpuSamples,slowWindows,fastWindows;
-    float reportedFps,reportedGpu,reportedCpu;
-    internal bool AutoTuning => profile=="auto";
+    bool warnedControl, warnedReport;
+
     [Serializable] sealed class PerformanceSample
     {
-        public string mode, profile;
-        public int targetFps, reflectionFrames, scaleChanges;
-        public float renderedFps, renderScale, cpuFrameMs, gpuFrameMs;
+        public string mode, quality, character;
+        public int targetFps, frames, overBudget, width, height, msaa, cascades, textureLimit;
+        public float renderedFps, renderScale, shadowDistance, gpuFrameMs, p95Ms, p99Ms, maxMs;
         public bool gpuTimingAvailable;
     }
 
@@ -71,9 +70,9 @@ internal sealed class WallpaperSession : MonoBehaviour
     {
         Application.runInBackground = true;
         QualitySettings.vSyncCount = 0;
-        Application.targetFrameRate = 20;
-        reportStart=Time.realtimeSinceStartup;
-        nextReport=reportStart+2;
+        Application.targetFrameRate = targetFps;
+        modePath = Path.Combine(runtimeDirectory, "mode.txt");
+        performancePath = Path.Combine(runtimeDirectory, "performance.json");
         viewer.SetWallpaperPresentation(false);
         Pointer = new WallpaperPointerInput(runtimeDirectory);
         Poll();
@@ -110,6 +109,7 @@ internal sealed class WallpaperSession : MonoBehaviour
         {
             AtomicWrite(Path.Combine(runtimeDirectory,"ready.txt"), "ready");
             ready = true;
+            ResetSample(Time.realtimeSinceStartupAsDouble);
             if(Paused)OnDemandRendering.renderFrameInterval=1000000;
         }
         catch (Exception ex) { Debug.LogWarning("Wallpaper ready: " + ex.Message); }
@@ -120,7 +120,7 @@ internal sealed class WallpaperSession : MonoBehaviour
     {
         if (Time.realtimeSinceStartup >= nextPoll)
         {
-            nextPoll = Time.realtimeSinceStartup + .12f;
+            nextPoll = Time.realtimeSinceStartup + .08f;
             Poll();
         }
         ObservePerformance();
@@ -135,18 +135,18 @@ internal sealed class WallpaperSession : MonoBehaviour
     {
         try
         {
-            string path = Path.Combine(runtimeDirectory,"mode.txt");
-            if (!File.Exists(path)) return;
-            string raw = File.ReadAllText(path).Trim();
-            if (raw == lastMode) return;
+            var stamp = File.GetLastWriteTimeUtc(modePath);
+            if (stamp == modeWriteTime) return;
+            string raw = File.ReadAllText(modePath).Trim();
             var fields = raw.Split('|');
-            if ((fields.Length != 4 && fields.Length != 5) || !int.TryParse(fields[1],out int fps) ||
-                !float.TryParse(fields[2], NumberStyles.Float,CultureInfo.InvariantCulture,out float scale))
-                return;
-            if (fields[0] != "wallpaper" && fields[0] != "interactive" && fields[0] != "paused") return;
-            bool interactive = fields[0] == "interactive";
-            bool pause = fields[0] == "paused";
-            if (Interactive != interactive || Paused != pause)
+            if (fields.Length != 3 || !int.TryParse(fields[1], out int fps) || (fps != 45 && fps != 60) ||
+                (fields[0] != "interactive" && fields[0] != "wallpaper" && fields[0] != "paused") ||
+                (fields[2] != "0" && fields[2] != "1"))
+                throw new IOException("Unrecognized wallpaper mode: " + raw);
+
+            bool interactive = fields[0] == "interactive", pause = fields[0] == "paused";
+            bool changed = Interactive != interactive || Paused != pause;
+            if (changed)
             {
                 Pointer?.Invalidate();
                 viewer.ResetWallpaperPointer();
@@ -154,111 +154,87 @@ internal sealed class WallpaperSession : MonoBehaviour
                 viewer.SetWallpaperPresentation(interactive);
                 if (!interactive && !restoring) Save();
             }
-            bool modeChanged=Interactive!=interactive||Paused!=pause;
+            if (changed || fps != targetFps) ResetSample(0);
             Interactive = interactive;
             Paused = pause;
             Time.timeScale = pause ? 0f : 1f;
-            targetFps=Mathf.Clamp(fps,8,60);
-            Application.targetFrameRate=targetFps;
-            // A fully covered desktop needs input/control polling, not rendering.
-            // Preserve the last visible image instead of rendering at 0.5 FPS.
+            targetFps = fps;
+            Application.targetFrameRate = pause ? 12 : fps;
+            // Leave the original PC pipeline intact, even on battery and while idle.
+            // Keep processing mode changes while covered without drawing new frames.
             OnDemandRendering.renderFrameInterval = pause && ready ? 1000000 : 1;
-            AudioListener.pause = pause || fields[3] != "1";
-            string nextProfile=fields.Length==5?fields[4]:"balanced";
-            float nextScale=Mathf.Clamp(scale,.55f,1f);
-            if(nextProfile!=profile||!Mathf.Approximately(profileScale,nextScale)||appliedScale<0)
-            {
-                profile=nextProfile;profileScale=nextScale;
-                ApplyScale(profileScale);
-                slowWindows=fastWindows=0;nextTune=Time.realtimeSinceStartup+8f;
-                ConfigureReflection();
-            }
-            if(modeChanged)
-            {
-                ConfigureReflection();
-                renderFrames=0;gpuSamples=0;cpuMs=gpuMs=0;
-                reportStart=Time.realtimeSinceStartup;
-                nextReport=reportStart+2f;
-                slowWindows=fastWindows=0;
-            }
-            lastMode = raw;
+            AudioListener.pause = pause || fields[2] != "1";
+            modeWriteTime = stamp;
+            warnedControl = false;
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
-
-    void ApplyScale(float scale)
-    {
-        if(Mathf.Approximately(appliedScale,scale))return;
-        if(GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline)
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
         {
-            if(!Mathf.Approximately(pipeline.renderScale,scale))pipeline.renderScale=scale;
-            pipeline.shadowCascadeCount=profile=="quality"?4:2;
-            pipeline.shadowDistance=profile=="quality"?10f:6f;
+            if (!warnedControl) Debug.LogWarning("Wallpaper mode: " + ex.Message);
+            warnedControl = true;
         }
-        appliedScale=scale;scaleChanges++;
     }
 
-    void ConfigureReflection()
+    void ResetSample(double start)
     {
-        PlanerReflection.WallpaperMaxSize=profile=="economy"?640:profile=="quality"?1280:960;
-        PlanerReflection.WallpaperReflectionInterval=Interactive?1f/30f:
-            profile=="economy"?1f/10f:profile=="quality"?1f/22f:1f/15f;
+        previousFrame = reportStart = start;
+        frameCount = gpuSamples = 0;
+        gpuMs = 0;
     }
 
     void ObservePerformance()
     {
-        if(!ready)return;
-        float now=Time.realtimeSinceStartup;
-        if(!Paused && OnDemandRendering.willCurrentFrameRender)
+        if (!ready) return;
+        double now = Time.realtimeSinceStartupAsDouble;
+        if (reportStart == 0) { ResetSample(now); return; }
+        if (!Paused && OnDemandRendering.willCurrentFrameRender)
         {
-            renderFrames++;
+            if (now > previousFrame)
+                frameTimes[frameCount++] = (float)((now - previousFrame) * 1000);
+            previousFrame = now;
             FrameTimingManager.CaptureFrameTimings();
-            if(FrameTimingManager.GetLatestTimings(1,timings)>0)
+            if (FrameTimingManager.GetLatestTimings(1, timings) > 0)
             {
-                double gpu=timings[0].gpuFrameTime;
-                if(gpu>0.01&&gpu<1000&&timings[0].cpuTimePresentCalled!=lastTimingStamp)
+                var timing = timings[0];
+                if (timing.gpuFrameTime > 0 && timing.cpuTimePresentCalled != lastTimingStamp)
                 {
-                    lastTimingStamp=timings[0].cpuTimePresentCalled;
-                    gpuMs+=gpu;cpuMs+=timings[0].cpuFrameTime;gpuSamples++;
+                    lastTimingStamp = timing.cpuTimePresentCalled;
+                    gpuMs += timing.gpuFrameTime;
+                    gpuSamples++;
                 }
             }
         }
-        if(now<nextReport)return;
-        float elapsed=Mathf.Max(.001f,now-reportStart);
-        reportedFps=renderFrames/elapsed;
-        reportedGpu=gpuSamples>0?(float)(gpuMs/gpuSamples):0;
-        reportedCpu=gpuSamples>0?(float)(cpuMs/gpuSamples):0;
-        int reflections=PlanerReflection.WallpaperReflectionFrames;
-        var data=new PerformanceSample{
-            mode=Paused?"paused":Interactive?"interactive":"wallpaper",profile=profile,
-            targetFps=Paused?0:targetFps,renderedFps=reportedFps,renderScale=appliedScale,
-            cpuFrameMs=reportedCpu,gpuFrameMs=reportedGpu,gpuTimingAvailable=gpuSamples>0,
-            reflectionFrames=reflections-reportReflectionFrames,scaleChanges=scaleChanges};
-        try{AtomicWrite(Path.Combine(runtimeDirectory,"performance.json"),JsonUtility.ToJson(data,true));}catch(IOException){}
-        catch(UnauthorizedAccessException){}
-        // Slow hysteresis: adapt only to sustained load. Never resize during
-        // full control mode or immediate interaction boosts, or while paused.
-        if(AutoTuning&&!Paused&&!Interactive&&targetFps<=30&&now>=nextTune)
+        if (now - reportStart < 4 && frameCount < frameTimes.Length) return;
+        var pipeline = UniversalRenderPipeline.asset;
+        var data = new PerformanceSample {
+            mode = Paused ? "paused" : Interactive ? "interactive" : "wallpaper",
+            quality = QualitySettings.names[QualitySettings.GetQualityLevel()],
+            character = viewer.CurrentCharacter, width = Screen.width, height = Screen.height,
+            renderScale = pipeline.renderScale, msaa = pipeline.msaaSampleCount,
+            textureLimit = QualitySettings.masterTextureLimit,
+            shadowDistance = pipeline.shadowDistance, cascades = pipeline.shadowCascadeCount,
+            targetFps = Paused ? 0 : targetFps, frames = frameCount,
+            renderedFps = (float)(frameCount / (now - reportStart)),
+            gpuTimingAvailable = gpuSamples > 0, gpuFrameMs = gpuSamples > 0 ? (float)(gpuMs / gpuSamples) : 0
+        };
+        if (frameCount > 0)
         {
-            float budget=1000f/targetFps;
-            bool slow=reportedFps<targetFps*.87f||(gpuSamples>0&&reportedGpu>budget*.9f);
-            bool fast=reportedFps>=targetFps*.96f&&gpuSamples>0&&reportedGpu<budget*.45f;
-            slowWindows=slow?slowWindows+1:0;fastWindows=fast?fastWindows+1:0;
-            if(slowWindows>=3&&appliedScale>.651f)
-            {
-                ApplyScale(Mathf.Max(.65f,appliedScale-.05f));
-                slowWindows=fastWindows=0;nextTune=now+12f;
-            }
-            else if(fastWindows>=5&&appliedScale<profileScale-.001f)
-            {
-                ApplyScale(Mathf.Min(profileScale,appliedScale+.05f));
-                slowWindows=fastWindows=0;nextTune=now+15f;
-            }
+            Array.Sort(frameTimes, 0, frameCount);
+            data.p95Ms = frameTimes[Mathf.CeilToInt(.95f * frameCount) - 1];
+            data.p99Ms = frameTimes[Mathf.CeilToInt(.99f * frameCount) - 1];
+            data.maxMs = frameTimes[frameCount - 1];
+            for (int i = frameCount - 1; i >= 0 && frameTimes[i] > 1000f / 30; --i) data.overBudget++;
         }
-        else{slowWindows=fastWindows=0;}
-        reportReflectionFrames=reflections;renderFrames=gpuSamples=0;cpuMs=gpuMs=0;
-        reportStart=now;nextReport=now+(Paused?4f:2f);
+        try
+        {
+            AtomicWrite(performancePath, JsonUtility.ToJson(data, true));
+            warnedReport = false;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            if (!warnedReport) Debug.LogWarning("Wallpaper performance report: " + ex.Message);
+            warnedReport = true;
+        }
+        ResetSample(now);
     }
 
     void Save()
@@ -289,8 +265,6 @@ internal sealed class WallpaperSession : MonoBehaviour
     void OnDestroy()
     {
         Pointer?.Dispose();
-        PlanerReflection.WallpaperMaxSize=0;
-        PlanerReflection.WallpaperReflectionInterval=0;
         OnDemandRendering.renderFrameInterval=1;
         Time.timeScale=1;
     }

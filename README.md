@@ -4,6 +4,10 @@
 
 **[在线试玩 · 丝与影](https://csdjk.github.io/LcLGenshinImpact/viewer/)**　·　[下载录屏（25.8 秒，8.36 MB）](https://raw.githubusercontent.com/csdjk/LcL-SilkAndShade/main/Docs/Demo/demo.mp4)　·　[接入指南](Docs/Integration.md)
 
+**[下载 Windows 交互壁纸（x64）](https://github.com/csdjk/LcL-SilkAndShade/releases/latest)**　·　[操作说明](Tools/Wallpaper/README.md)
+
+安装后可在桌面拖动角色、滚轮缩放。双击托盘图标或按 `Ctrl + Alt + W` 切换角色和调整画面。退出程序即可恢复原桌面。
+
 https://github.com/user-attachments/assets/b28c2343-26a4-40f8-928a-6ecaea6086d0
 
 <p>

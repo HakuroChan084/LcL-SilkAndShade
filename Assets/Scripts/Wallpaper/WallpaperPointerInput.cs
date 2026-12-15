@@ -125,7 +125,7 @@ internal sealed class WallpaperPointerInput : IDisposable
             controller.ReceiveWallpaperPointer(Cancel,Vector2.zero,0);
             return;
         }
-        // Preserve press/release/wheel edges even in 10 FPS economy mode.
+        // Preserve press/release/wheel edges even when several arrive in one frame.
         while(lastRead<end)
         {
             int n=lastRead+1,p=Header+((n-1)%Slots)*Record;
