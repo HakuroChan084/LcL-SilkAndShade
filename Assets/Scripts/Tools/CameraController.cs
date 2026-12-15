@@ -96,7 +96,8 @@ public class CameraController : MonoBehaviour
         if (fragment >= 0)
         {
             string requested = Application.absoluteURL.Substring(fragment + 1);
-            if (exhibits.ContainsKey(requested)) SelectCharacter(requested);
+            if (exhibits.ContainsKey(requested))
+                SelectCharacter(requested);
         }
         StartCoroutine(NotifyFirstFrame());
 #endif
@@ -111,6 +112,10 @@ public class CameraController : MonoBehaviour
         yield return new WaitForEndOfFrame();
         WebGLInput.captureAllKeyboardInput = false;
         LcLSceneReady();
+#if VIEWER_ACTOR_BUNDLES
+        int limit = LcLMipLimit();
+        if (limit > 0) yield return StreamViewerDetail(limit);
+#endif
     }
 #endif
 
@@ -121,19 +126,108 @@ public class CameraController : MonoBehaviour
         StartCoroutine(SwitchCharacter(id));
     }
 
+#if UNITY_WEBGL && VIEWER_ACTOR_BUNDLES && !UNITY_EDITOR
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern int LcLMipLimit();
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern void LcLRequestMip(string textureName, int width);
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern int LcLMipSize();
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern void LcLCopyMip(byte[] destination);
+
+    // The packed page starts with Unity's small mips. Keep the texture instance
+    // so every shared material and runtime material copy sees the same upgrade.
+    System.Collections.IEnumerator StreamViewerDetail(int limit)
+    {
+        var textures = new List<Texture2D>();
+        foreach (var texture in Resources.FindObjectsOfTypeAll<Texture2D>())
+            if (texture.name.StartsWith("ViewerMip-", System.StringComparison.Ordinal))
+                textures.Add(texture);
+        for (int width = 1024; width <= limit; width *= 2)
+            foreach (var texture in textures)
+            {
+                if (!texture || texture.width * 2 != width) continue;
+                while (switching || !IsDefaultActor) yield return null;
+                LcLRequestMip(texture.name, width);
+                int size;
+                while ((size = LcLMipSize()) == 0) yield return null;
+                if (size > 0) ApplyViewerDetail(texture, width, size, width == limit);
+                yield return null;
+            }
+    }
+
+    static void ApplyViewerDetail(Texture2D texture, int width, int size, bool last)
+    {
+        var tail = texture.GetRawTextureData();
+        var pixels = new byte[size + tail.Length];
+        LcLCopyMip(pixels);
+        System.Buffer.BlockCopy(tail, 0, pixels, size, tail.Length);
+        if (!texture.Reinitialize(width, width, texture.graphicsFormat, true))
+        {
+            Debug.LogWarning("Could not resize viewer texture: " + texture.name);
+            return;
+        }
+        texture.LoadRawTextureData(pixels);
+        texture.Apply(false, last);
+    }
+
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern void LcLRequestActor(string id);
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern int LcLActorSize();
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    static extern void LcLCopyActor(byte[] destination);
+
+    readonly Dictionary<string, GameObject> actorPrefabs = new Dictionary<string, GameObject>();
+
+    // SelectCharacter serializes requests. Retain the loaded prefab, not the download buffer.
+    System.Collections.IEnumerator FetchActor(string id)
+    {
+        LcLRequestActor(id);
+        int size;
+        while ((size = LcLActorSize()) == 0) yield return null;
+        if (size < 0) yield break;
+        byte[] bytes = new byte[size];
+        LcLCopyActor(bytes);
+        var load = AssetBundle.LoadFromMemoryAsync(bytes);
+        bytes = null;
+        yield return load;
+        var bundle = load.assetBundle;
+        if (!bundle) yield break;
+        try
+        {
+            var request = bundle.LoadAssetAsync<GameObject>(id);
+            yield return request;
+            if (!(request.asset is GameObject prefab)) yield break;
+            if (prefab.TryGetComponent<StarRailWardrobeActor>(out var actor) && actor.characterId == id)
+                actorPrefabs.Add(id, prefab);
+        }
+        finally { bundle.Unload(false); }
+    }
+#endif
+
     System.Collections.IEnumerator SwitchCharacter(string id)
     {
         switching = true;
         fabric.SetCharacterLoading(true);
         StarRailWardrobeActor next = null;
+#if UNITY_WEBGL && VIEWER_ACTOR_BUNDLES && !UNITY_EDITOR
+        if (id != "Keqing" && !exhibits.ContainsKey(id) && !actorPrefabs.ContainsKey(id))
+            yield return FetchActor(id);
+#endif
         exhibits.TryGetValue(id, out var nextExhibit);
         if (cachedWardrobe && cachedWardrobe.characterId==id)
             next=cachedWardrobe;
         else if (!nextExhibit && id != "Keqing")
         {
+#if UNITY_WEBGL && VIEWER_ACTOR_BUNDLES && !UNITY_EDITOR
+            actorPrefabs.TryGetValue(id, out var prefab);
+#else
             var request = Resources.LoadAsync<GameObject>("StarRail/Adapted/" + id);
             yield return request;
             var prefab = request.asset as GameObject;
+#endif
             if (prefab)
             {
                 var instance = Instantiate(prefab, rotateObject, false);

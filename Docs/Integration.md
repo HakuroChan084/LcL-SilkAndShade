@@ -30,6 +30,24 @@
 4. **对齐 CPU 和 GPU。** [HosieryCollection.cs](../Assets/Scripts/Stockings/HosieryCollection.cs) 的 `MaterialHeight` 与 `WornHeight` 在材料坐标和穿着坐标之间转换。连同 `HemRelief` 一起修改时，请同步 [Stocking.hlsl](../Assets/Shaders/Libs/Stocking.hlsl) 的对应公式。先测试静止，再下拉边缘并松开，最后检查破口是否沿着同一片织物移动。
 5. **接入界面。** 角色演示的 [WardrobePanel](../Assets/Scripts/Stockings/WardrobePanel.cs) 需要 `Canvas/Panel`、字体、图标和手势素材。可将其替换为自己的 UI。独立预览窗口只使用 Unity 编辑器的内置控件。
 
+## WebGL 角色按需加载
+
+两个 showcase 构建入口都会读取 `Resources/StarRail/Catalog.json`。首屏只包含默认角色和头像。目录中的其他角色和可选展示角色各自打成一个 WebGL AssetBundle，首次点击或通过展示角色的 URL 片段直达时加载。切回时复用本次会话的预制体或展示实例。下载失败后仍可操作当前角色，再次点击目标头像可重试。
+
+[构建脚本](../Assets/Editor/ViewerActorBundles.cs) 在打包期间将目录中的预制体临时移出 `Resources`，结束时移回。构建时请勿同时编辑这些预制体。若编辑器被强制退出，检查原目录缺失的预制体，并按 GUID 恢复对应资源后再构建。
+
+本地原始构建需要保留 `Build/*.bundle`。静态站点按 `viewer-actors` 清单封装，每个角色和主场景共用无损分块格式。[加载器](../Tools/pages-runtime.js) 接收角色 ID 到分块清单的映射。首屏必需资源到齐后，按目录顺序一次预取一块到 Cache Storage。点选时复用进行中的同一块，并行下载缺失块。切换到其他目标时暂停无关预取。
+
+页面隐藏、缓存不可用，或浏览器报告省流、蜂窝网络、2G 或 3G 时不主动预取其他角色。浏览器无法识别网络类型时仍可能产生额外流量。验收时分别测量进页立即切换、预取后切换、切回已加载角色，并检查跨角色抢占和断网重试。
+
+静态站点的首屏场景由桌面和移动端共用。[贴图拆分脚本](../Tools/mobile_assets.py) 核对 WebGL 构建实际使用的半分辨率设置，省去 GPU 不会使用的最高 mip 层，并将已处理贴图标记为不再受此限制。主贴图首屏保留 Unity 生成的 512 及以下各级，达到原手机端显示分辨率。桌面首帧后补齐原始 1024 层。切到其他角色后暂停请求下一张贴图。网络失败时继续显示已加载的清晰度，并将失败的贴图标识写入控制台。原始 Unity 构建不拆分贴图。更新加载器时需同步重新构建和封装，保留页面中的 `viewer-mips` 版本标记。
+
+### WebGL 首屏传输
+
+封装版将程序压缩为 `.wasm.gz.bin`，在浏览器解压的同时编译。静态服务器按二进制文件提供原始内容，不要为已封装的文件手动标记 `Content-Encoding: gzip`。程序原始字节的哈希仍用于标识版本。
+
+桌面和手机共用一份首屏场景清单，桌面端另有贴图细节清单。封装时通过 [filter_web_chunks](../Tools/load_filter.py) 在 UnityFS 块之间切分，记录每段在原始数据中的位置。浏览器逐段校验、解压并还原首屏场景，交给 Unity 后等待首帧。发布时将入口页、加载器和本次封装生成的全部文件一起更新。
+
 ## 渲染和构建差异
 
 - 公开版通过 Package Manager 使用标准 URP 12.1.6。在自己的场景中创建并指定 URP 管线和 Renderer，按需要添加 [角色 Renderer Feature](../Assets/Scripts/Render/miHoYoFeature.cs)。若使用旧版光照面板，请为 `UIEvents.outlineRenderer` 赋值，并确保目标 Feature 名为 `Outline`。

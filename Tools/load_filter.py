@@ -12,7 +12,9 @@ ROW = struct.Struct("<12I")
 
 
 def _blocks(data):
-    """Locate standard LZ4 blocks in the UnityFS entry without reserializing assets."""
+    """Accept both standalone character bundles and the scene's embedded UnityFS."""
+    if data.startswith(b"UnityFS\0"):
+        return _bundle_blocks(data, 0, len(data))
     if not data.startswith(b"UnityWebData1.0\0"):
         return
     end, = struct.unpack_from("<I", data, 16)
@@ -22,9 +24,10 @@ def _blocks(data):
         name = data[pos + 12:pos + 12 + nlen]
         pos += 12 + nlen
         if name == b"data.unity3d":
-            break
-    else:
-        return
+            return _bundle_blocks(data, start, size)
+
+
+def _bundle_blocks(data, start, size):
     if size < 64 or start + size > len(data) or data[start:start + 8] != b"UnityFS\0":
         return
     version, = struct.unpack_from(">I", data, start + 8)
@@ -112,10 +115,31 @@ def _split(packed, raw_size):
     return fields
 
 
-def filter_web_data(data):
-    # Unknown bundle formats still use the established gzip-only transport.
+def filter_web_chunks(data):
+    """Split between LZ4 blocks so the browser can restore each part as it arrives."""
     try:
         blocks = _blocks(data)
+    except (ValueError, IndexError, struct.error, lz4.block.LZ4BlockError):
+        blocks = None
+    if not blocks:
+        yield 0, data
+        return
+    start = 0
+    part = []
+    for at, packed, raw in blocks:
+        if part and at + packed - start > 2 * GROUP_LIMIT:
+            yield start, filter_web_data(data[start:at], part)
+            start = at
+            part = []
+        part.append((at - start, packed, raw))
+    yield start, filter_web_data(data[start:], part)
+
+
+def filter_web_data(data, blocks=None):
+    # Unknown bundle formats still use the established gzip-only transport.
+    try:
+        if blocks is None:
+            blocks = _blocks(data)
         if not blocks:
             return data
         output = bytearray(data)
