@@ -10,6 +10,12 @@
 
 运行时，角色列表会自动添加该节点。此模式只提供观察、光照、环境、截图和可用的待机控制。不要挂载 `StarRailWardrobeActor`，也无需烘焙织物数据。使用 `-executeMethod AtelierViewerSmoke.RunShowcase` 可在编辑器中用临时几何体检查菜单隔离和角色切换，测试不会保存场景。
 
+### WebGL 预览与构建
+
+在 **Tools → Silk and Shade** 选择 **Build local showcase WebGL**，输出到 `Build/ShowcaseWeb`。公开试玩选择 **Build Pages showcase WebGL**，输出到 `Build/StockingsWeb`，随后按试玩页发布流程封装。两个入口都不改写 `Main.unity`。
+
+本地预览使用 [18478](http://127.0.0.1:18478/)。已有服务指向 `Build/ShowcaseWeb` 时，更新该目录并刷新原页面。服务未启动时，在工程根目录运行 `python -m http.server 18478 --bind 127.0.0.1 --directory Build/ShowcaseWeb`。端口被占用时先核对服务归属，不另开端口。
+
 ## 先分别检查形状和材质
 
 从 **Tools → Silk and Shade → Fabric Preview** 打开独立预览。这个窗口用 [TearProfile](../Assets/Scripts/Stockings/TearProfile.cs) 生成破口的上、下端点及每一行的左右边界，与运行时共用轮廓算法。它显示的是已经撕开后的形状，力度调到 0 仍有最小开口。演示中是否触发撕裂由交互逻辑另外判断。
