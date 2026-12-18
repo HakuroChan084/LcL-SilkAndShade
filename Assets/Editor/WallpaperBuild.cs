@@ -17,7 +17,7 @@ public static class WallpaperBuild
         // Called on an isolated build copy; never mutate source WebGL settings.
         PlayerSettings.companyName = "LcL";
         PlayerSettings.productName = "SilkAndShadeWallpaper";
-        PlayerSettings.bundleVersion = "0.2.1";
+        PlayerSettings.bundleVersion = "0.2.4";
         const string iconPath = "Assets/Editor/SilkAndShade.png";
         var icon = AssetDatabase.LoadAssetAtPath<Texture2D>(iconPath);
         if (!icon) throw new BuildFailedException("Missing wallpaper icon: " + iconPath);

@@ -245,7 +245,7 @@ namespace SilkWallpaperSetup
             using(var key=Registry.CurrentUser.CreateSubKey(RegistryPath))
             {
                 key.SetValue("DisplayName",Product);
-                key.SetValue("DisplayVersion","0.2.1");
+                key.SetValue("DisplayVersion","0.2.4");
                 key.SetValue("Publisher","LcL");
                 key.SetValue("InstallLocation",dir);
                 key.SetValue("DisplayIcon",exe);
@@ -342,7 +342,7 @@ namespace SilkWallpaperSetup
                 Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
                 var head=new Panel{Dock=DockStyle.Top,Height=105,BackColor=Color.FromArgb(43,32,65)};
                 head.Controls.Add(new Label{Text="丝与影",Font=new Font("Microsoft YaHei UI",22,FontStyle.Bold),ForeColor=Color.White,AutoSize=true,Location=new Point(23,15)});
-                head.Controls.Add(new Label{Text="实时交互式动态壁纸  ·  Windows x64  ·  v0.2.1",Font=new Font("Microsoft YaHei UI",10),ForeColor=Color.FromArgb(220,213,240),AutoSize=true,Location=new Point(27,62)});
+                head.Controls.Add(new Label{Text="实时交互式动态壁纸  ·  Windows x64  ·  v0.2.4",Font=new Font("Microsoft YaHei UI",10),ForeColor=Color.FromArgb(220,213,240),AutoSize=true,Location=new Point(27,62)});
                 Controls.Add(head);
                 Controls.Add(new Label{Text="安装位置",AutoSize=true,Location=new Point(25,123)});
                 location=new TextBox{Text=ExistingInstall(),ReadOnly=true,TabStop=false,Multiline=true,WordWrap=true,ScrollBars=ScrollBars.Vertical,Location=new Point(27,150),Size=new Size(414,48)};
