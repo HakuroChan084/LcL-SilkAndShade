@@ -1,0 +1,240 @@
+name: Build Mobile (APK + IPA)
+
+# Chạy tay (Actions -> Run workflow) hoặc khi push tag dạng v1.0.0
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+env:
+  UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+  UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+  UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+  # Bundle id dùng cho cả Android + iOS. Đổi thành id riêng của bạn.
+  BUNDLE_ID: com.yourname.silkandshade
+
+jobs:
+  # ---------------------------------------------------------------
+  # 0. Kiểm tra giấy phép gốc còn nguyên, không bị sửa
+  # ---------------------------------------------------------------
+  license-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check LICENSE exists
+        run: |
+          ls LICENSE* COPYING* 2>/dev/null || { echo "::error::Không thấy file LICENSE"; exit 1; }
+
+      - name: Check LICENSE unchanged vs upstream
+        # Thêm remote 'upstream' trỏ về repo gốc rồi so sánh.
+        # Nếu bạn chưa biết repo gốc, xoá step này đi.
+        env:
+          UPSTREAM_URL: ${{ vars.UPSTREAM_URL || 'https://github.com/csdjk/LcL-SilkAndShade' }}
+        run: |
+          if [ -z "$UPSTREAM_URL" ]; then echo "Bỏ qua: chưa đặt UPSTREAM_URL"; exit 0; fi
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream --depth=1
+          for f in LICENSE LICENSE.md LICENSE.txt COPYING; do
+            if git cat-file -e upstream/HEAD:"$f" 2>/dev/null; then
+              git diff --exit-code upstream/HEAD -- "$f" \
+                || { echo "::error::$f khác với bản gốc. Không được sửa giấy phép."; exit 1; }
+            fi
+          done
+
+  # ---------------------------------------------------------------
+  # 1. Android APK
+  # ---------------------------------------------------------------
+  build-android:
+    needs: license-guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-Android-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-Android-
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk || true
+
+      - uses: game-ci/unity-builder@v4
+        with:
+          unityVersion: 2021.3.0f1               # đúng bản trong ProjectVersion.txt
+          targetPlatform: Android
+          androidExportType: androidPackage      # = APK
+          androidTargetSdkVersion: AndroidApiLevel34
+          buildMethod: MobileBuild.BuildAndroid
+          buildName: SilkAndShade
+          versioning: Semantic
+          # Ký APK (tuỳ chọn). Không đặt thì ra APK debug-signed vẫn cài được.
+          androidKeystoreName: ${{ secrets.ANDROID_KEYSTORE_NAME }}
+          androidKeystoreBase64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          androidKeystorePass: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          androidKeyaliasName: ${{ secrets.ANDROID_KEYALIAS_NAME }}
+          androidKeyaliasPass: ${{ secrets.ANDROID_KEYALIAS_PASS }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SilkAndShade-apk
+          path: |
+            build/Android/*.apk
+            LICENSE*
+
+  # ---------------------------------------------------------------
+  # 2. iOS: Unity xuất project Xcode (chạy trên Linux cho rẻ)
+  # ---------------------------------------------------------------
+  build-ios-project:
+    needs: license-guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-iOS-
+
+      - uses: game-ci/unity-builder@v4
+        with:
+          unityVersion: 2021.3.0f1
+          targetPlatform: iOS
+          buildMethod: MobileBuild.BuildIOS
+          buildName: SilkAndShade
+          versioning: Semantic
+
+      - name: Tar Xcode project (giữ nguyên quyền file)
+        run: tar -C build/iOS -czf ios-xcode-project.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcode-project
+          path: ios-xcode-project.tar.gz
+
+  # ---------------------------------------------------------------
+  # 3. iOS: Xcode build -> IPA (ký hoặc không ký)
+  # ---------------------------------------------------------------
+  build-ios-ipa:
+    needs: build-ios-project
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4   # để lấy LICENSE đính kèm
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-xcode-project
+
+      - name: Extract
+        run: |
+          mkdir xcproj && tar -xzf ios-xcode-project.tar.gz -C xcproj
+
+      - name: Detect signing secrets
+        id: sign
+        run: |
+          if [ -n "${{ secrets.IOS_CERT_P12_BASE64 }}" ] && [ -n "${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ----- Nhánh ĐÃ KÝ (cần Apple Developer Program) -----
+      - name: Import certificate + provisioning profile
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          CERT_P12: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.IOS_CERT_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"
+          security create-keychain -p "ci" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "ci" "$KC"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "ci" "$KC"
+          security list-keychain -d user -s "$KC"
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROFILE" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/ci.mobileprovision
+
+      - name: Archive + export signed IPA
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          PROFILE_NAME: ${{ secrets.IOS_PROFILE_NAME }}
+          EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD || 'ad-hoc' }}  # ad-hoc | app-store | development
+        run: |
+          cd xcproj
+          cat > ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>${EXPORT_METHOD}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict><key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string></dict>
+          </dict></plist>
+          EOF
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone \
+            -configuration Release -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            archive
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist -exportPath "$GITHUB_WORKSPACE/out"
+
+      # ----- Nhánh KHÔNG KÝ (để sideload bằng AltStore / Sideloadly) -----
+      - name: Archive + pack UNSIGNED IPA
+        if: steps.sign.outputs.signed == 'false'
+        run: |
+          cd xcproj
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone \
+            -configuration Release -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive
+          mkdir -p "$GITHUB_WORKSPACE/out/Payload"
+          cp -R "$RUNNER_TEMP"/app.xcarchive/Products/Applications/*.app "$GITHUB_WORKSPACE/out/Payload/"
+          cd "$GITHUB_WORKSPACE/out"
+          zip -qr SilkAndShade-unsigned.ipa Payload
+          rm -rf Payload
+
+      - name: Attach LICENSE
+        run: cp LICENSE* out/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SilkAndShade-ipa
+          path: out/*
+
+  # ---------------------------------------------------------------
+  # 4. Gắn APK + IPA vào GitHub Release khi push tag
+  # ---------------------------------------------------------------
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-android, build-ios-ipa]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/**/*.apk
+            dist/*.ipa
+            dist/LICENSE*
